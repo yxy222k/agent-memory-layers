@@ -94,3 +94,11 @@ Existing repositories without a sync policy keep Git synchronization. To disable
 Use `capture --body "Observation"` or `capture --body-stdin` for a complete note. A title alone creates a template marked `draft: true`. Fill it in and remove the draft flag before automatic submission. Set `"capture_policy": {"require_body": true}` to reject templates. Explicitly empty bodies fail. POSIX publication requires hard links in the destination directory. An unsupported filesystem fails without overwriting a note.
 
 The Stop hook and sync select new AML entries for their own host and agent. Pass the same identity to capture and sync. Old or hand-authored files without an unambiguous capture identity remain available for manual Git review. Existing edits and deletions are never part of an automatic capture commit. Git synchronization still publishes the branch history, including earlier local commits. Use local-only mode if publication is prohibited.
+
+## Client upgrades
+
+Upgrade the instance script first. Run install for the original tool and repository. Inspect the generated commands before granting trust. Existing custom Git hook directories or unmanaged pre-push scripts require manual integration. AML refuses to replace them.
+
+Codex and Claude receive a SessionStart context. The Codex installer recognizes a previous equivalent Claude-format command in its original group. Antigravity uses the agent-memory-layers namespace and injects once per conversation when a conversation identifier is available. Its marker stores no prompt content. The installer migrates matching older grouped handlers. Other tools retain instruction-only installation.
+
+Keep the same repository path when reinstalling or uninstalling. Only generated commands for that repository are matched. Review customized commands manually. The installer preserves unrelated handlers. Invalid JSON stops installation instead of resetting the file. Run client tests with a temporary home and synthetic data. Never include local configuration files or live session logs in a public patch.

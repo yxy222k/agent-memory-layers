@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
+import shlex
 import tempfile
 import uuid
 import datetime as dt
@@ -302,9 +304,33 @@ def copy_tree_no_clobber(src: Path, dst: Path) -> int:
     return copied
 
 
+def check_hook_destination(repo: Path) -> None:
+    if not (repo / ".git").exists():
+        return
+    rc, configured = git_cmd(repo, "config", "--get", "core.hooksPath")
+    if rc == 0 and configured != "scripts/git-hooks":
+        raise ValueError("custom hooksPath present, integrate the AML pre-push guard manually")
+    if rc not in (0, 1):
+        raise ValueError("cannot verify Git hooksPath")
+    if rc == 1:
+        code, directory = git_cmd(repo, "rev-parse", "--git-path", "hooks")
+        if code or any(f.is_file() and not f.name.endswith(".sample")
+                       for f in (repo / directory).glob("*")):
+            raise ValueError("existing Git hooks, integrate the AML pre-push guard manually")
+    guard = repo / "scripts/git-hooks/pre-push"
+    if not safe_local(repo, guard) or not safe_local(repo, repo / "scripts/aml.py"):
+        raise ValueError("unsafe script directory")
+    if guard.exists():
+        header = guard.read_text(encoding="utf-8").splitlines()[:2]
+        if not any(line.startswith(("# Auto-installed by agent-memory-layers:",
+                                    "# Pre-push safety hook: blocks leaking private instances")) for line in header):
+            raise ValueError("custom pre-push guard present, refusing replacement")
+
+
 def install_git_pre_push(repo: Path, script_self: Path) -> None:
     if not (repo / ".git").exists():
         return
+    check_hook_destination(repo)
     hooks_dir = repo / "scripts" / "git-hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
     hook_file = hooks_dir / "pre-push"
@@ -330,12 +356,14 @@ def install_git_pre_push(repo: Path, script_self: Path) -> None:
         hook_file.chmod(0o755)
     except OSError:
         pass
-    git_cmd(repo, "config", "core.hooksPath", "scripts/git-hooks")
+    if git_cmd(repo, "config", "core.hooksPath", "scripts/git-hooks")[0]:
+        raise ValueError("unable to configure the AML pre-push guard")
 
 
 def cmd_init(args: argparse.Namespace) -> int:
     root = kit_root()
     target = Path(args.target).resolve()
+    check_hook_destination(target)
     previous = target / "aml.json"
     if previous.exists() and args.local_only and not local_only(load_config(target)):
         raise ValueError("existing sync_policy unchanged, edit aml.json explicitly")
@@ -518,27 +546,36 @@ def cmd_hook_start(args: argparse.Namespace) -> int:
     except Exception:  # noqa: BLE001
         payload = {}
 
-    session_key = payload.get("conversationId") or payload.get("session_id") or ""
-    if session_key:
-        state_dir = aml_home() / "state"
-        state_dir.mkdir(parents=True, exist_ok=True)
-        marker = state_dir / sanitize_slug(session_key)
-        if marker.exists():
+    if not isinstance(payload, dict):
+        payload = {}
+    if args.format == "antigravity" and payload.get("invocationNum", 0) not in (0, "0"):
+        print("{}")
+        return 0
+    session = payload.get("conversationId") or payload.get("session_id")
+    marker = None
+    if session and args.format == "antigravity":
+        key = json.dumps([repo.as_posix(), host, agent, session]).encode()
+        marker = aml_home() / "state" / hashlib.sha256(key).hexdigest()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            marker.touch(exist_ok=False)
+        except FileExistsError:
             print("{}")
             return 0
-        try:
-            marker.write_text("", encoding="utf-8")
-        except OSError:
-            pass
 
     cwd_str = payload.get("cwd") or payload.get("workspacePath")
-    cwd = Path(cwd_str) if cwd_str else Path.cwd()
-    msg = build_start_manifest(repo, host, agent, cwd=cwd, do_pull=True)
+    cwd = Path(cwd_str) if isinstance(cwd_str, str) and cwd_str else Path.cwd()
+    try:
+        msg = build_start_manifest(repo, host, agent, cwd=cwd, do_pull=True)
+    except Exception:
+        if marker is not None:
+            marker.unlink(missing_ok=True)
+        raise
 
     fmt = args.format
     if fmt == "antigravity":
         print(json.dumps({"injectSteps": [{"ephemeralMessage": msg}]}, ensure_ascii=False))
-    elif fmt == "claude":
+    elif fmt in ("claude", "codex"):
         print(
             json.dumps(
                 {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}},
@@ -885,7 +922,12 @@ TOOL_INSTRUCTION_DEFAULTS: dict[str, str] = {
 
 
 def render_bootstrap_block(repo: Path, host: str, agent_id: str, py_cmd: list[str]) -> str:
-    py_str = " ".join(py_cmd)
+    cfg = load_config(repo)
+    py_str = hook_command(py_cmd)
+    pull = "" if local_only(cfg) else " --pull"
+    policy = "- Local only. Do not pull, push or publish this instance.\n" if local_only(cfg) else ""
+    if cfg.get("capture_policy", {}).get("work_only"):
+        policy += "- Capture work findings only. Exclude personal preferences and raw conversations.\n"
     aml_script = (repo / "scripts" / "aml.py").as_posix()
     if not (repo / "scripts" / "aml.py").exists():
         aml_script = Path(__file__).resolve().as_posix()
@@ -895,8 +937,9 @@ def render_bootstrap_block(repo: Path, host: str, agent_id: str, py_cmd: list[st
         f"# agent-memory-layers Startup & Write Protocol\n\n"
         f"- Identity: `{host}/{agent_id}` | Memory Root: `{repo_posix}`\n"
         f"- At session start (unless already injected by a SessionStart/PreInvocation hook), run:\n"
-        f"  `{py_str} \"{aml_script}\" start --repo \"{repo_posix}\" --host \"{host}\" --agent \"{agent_id}\" --pull`\n"
+        f"  `{py_str} \"{aml_script}\" start --repo \"{repo_posix}\" --host \"{host}\" --agent \"{agent_id}\"{pull}`\n"
         f"  and read ONLY the files listed under `READ-ON-START`.\n"
+        f"{policy}"
         f"- Load `1_theory/`, `2_calibration/`, `3_skills/`, `4_anomalies/`, and `transcripts/` strictly on demand.\n"
         f"- Scoped search (prevents cross-product & cross-tenant leakage):\n"
         f"  `{py_str} \"{aml_script}\" search --repo \"{repo_posix}\" [--product <slug>] [--tenant <code>] \"<query>\"`\n"
@@ -904,7 +947,7 @@ def render_bootstrap_block(repo: Path, host: str, agent_id: str, py_cmd: list[st
         f"4) Per-asset SN baselines > 5) General theory/SOPs/skills.\n"
         f"- Online write boundary: NEVER overwrite curated files (`0_control/`, `MEMORY.md`, `1_theory/`, "
         f"`2_calibration/`, `3_skills/`) during live tasks. Capture new findings as uniquely named files via "
-        f"`capture` into `inbox/`, `transcripts/`, or `4_anomalies/open/`, then sync at turn end:\n"
+        f"`capture --body-stdin --host {host} --agent {agent_id}` into `inbox/`, `transcripts/`, or `4_anomalies/open/`, then sync at turn end:\n"
         f"  `{py_str} \"{aml_script}\" sync --repo \"{repo_posix}\" --host \"{host}\" --agent \"{agent_id}\"`\n"
         f"{BOOTSTRAP_END}\n"
     )
@@ -915,11 +958,11 @@ def upsert_block(file_path: Path, block: str) -> None:
     existing = file_path.read_text(encoding="utf-8") if file_path.is_file() else ""
     pattern = re.compile(re.escape(BOOTSTRAP_BEGIN) + r".*?" + re.escape(BOOTSTRAP_END) + r"\n?", re.S)
     if pattern.search(existing):
-        updated = pattern.sub(block, existing)
+        updated = pattern.sub(lambda _: block, existing)
     else:
         sep = "\n" if existing and not existing.endswith("\n") else ""
         updated = existing + sep + block
-    file_path.write_text(updated, encoding="utf-8")
+    write_config(file_path, updated)
 
 
 def remove_block(file_path: Path) -> bool:
@@ -929,76 +972,176 @@ def remove_block(file_path: Path) -> bool:
     pattern = re.compile(re.escape(BOOTSTRAP_BEGIN) + r".*?" + re.escape(BOOTSTRAP_END) + r"\n?", re.S)
     if not pattern.search(existing):
         return False
-    file_path.write_text(pattern.sub("", existing), encoding="utf-8")
+    write_config(file_path, pattern.sub("", existing))
     return True
 
 
+def read_object(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    return data
+
+
+def write_config(path: Path, text: str) -> None:
+    """Replace only complete files. Preserve existing permissions and line endings."""
+    if path.is_symlink():
+        raise ValueError("refusing a linked configuration")
+    previous = path.read_bytes() if path.exists() else None
+    if previous and b"\r\n" in previous:
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    content = text.encode("utf-8")
+    if previous == content:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        tmp.write_bytes(content)
+        if previous is not None:
+            shutil.copymode(path, tmp)
+        if (path.read_bytes() if path.exists() else None) != previous:
+            raise ValueError("configuration changed during write")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def write_object(path, data):
+    if read_object(path) != data:
+        write_config(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def hook_command(args):
+    if os.name == "nt":
+        return subprocess.list2cmdline(args)
+    return shlex.join(args)
+
+
 def configure_tool_hooks(
-    tool: str,
-    repo: Path,
-    host: str,
-    agent_id: str,
-    py_cmd: list[str],
-    remove: bool = False,
+    tool: str, repo: Path, host: str, agent_id: str, py_cmd: list[str], remove: bool = False,
 ) -> str | None:
-    aml_script = (repo / "scripts" / "aml.py")
-    if not aml_script.exists():
-        aml_script = Path(__file__).resolve()
-    py_prefix = " ".join(f'"{c}"' if " " in c else c for c in py_cmd)
-    fmt = "antigravity" if tool == "antigravity" else "claude"
-
-    start_cmd = (
-        f'{py_prefix} "{aml_script.as_posix()}" hook-start '
-        f'--repo "{repo.as_posix()}" --host "{host}" --agent "{agent_id}" --format {fmt}'
-    )
-    stop_cmd = (
-        f'{py_prefix} "{aml_script.as_posix()}" hook-stop '
-        f'--repo "{repo.as_posix()}" --host "{host}" --agent "{agent_id}"'
-    )
-
-    hook_paths = {
-        "antigravity": ("~/.gemini/config/hooks.json", "PreInvocation", "Stop"),
-        "claude": ("~/.claude/settings.json", "SessionStart", "Stop"),
-        "codex": ("~/.codex/hooks.json", "SessionStart", "Stop"),
+    targets = {
+        "antigravity": (".gemini/config/hooks.json", "PreInvocation"),
+        "claude": (".claude/settings.json", "SessionStart"),
+        "codex": (".codex/hooks.json", "SessionStart"),
     }
-    if tool not in hook_paths:
+    if tool not in targets:
         return None
+    filename, start = targets[tool]
+    path = Path.home() / filename
+    data = read_object(path)
+    local = repo / "scripts" / "aml.py"
+    script = local if local.is_file() else Path(__file__).resolve()
+    commands = {}
+    for event, action in ((start, "hook-start"), ("Stop", "hook-stop")):
+        args = [*py_cmd, script.as_posix(), action, "--repo", repo.as_posix(),
+                "--host", host, "--agent", agent_id]
+        if event == start:
+            args.extend(["--format", tool])
+        commands[event] = hook_command(args)
 
-    cfg_file_str, start_event, stop_event = hook_paths[tool]
-    cfg_file = Path(os.path.expanduser(cfg_file_str))
-    data: dict[str, Any] = {}
-    if cfg_file.is_file():
+    def owned(item, event):
+        # Match full generated invocations, never a substring in another command.
+        if not isinstance(item, dict) or item.get("type") != "command":
+            return False
+        if not isinstance(item.get("command"), str):
+            return False
         try:
-            data = json.loads(cfg_file.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            data = {}
+            words = shlex.split(item["command"], posix=os.name != "nt")
+        except (TypeError, ValueError, AttributeError):
+            return False
+        if os.name == "nt":
+            words = [word.strip('"') for word in words]
+        if not words or not re.fullmatch(r"(?:pythonw?[0-9.]*|py|pypy[0-9.]*)(?:\.exe)?",
+                                          Path(words[0]).name, re.I):
+            return False
+        tail = words[2:] if words[1:2] == ["-3"] else words[1:]
+        action = {start: "hook-start", "Stop": "hook-stop", "UserPromptSubmit": "hook-prompt"}[event]
+        if event == start:
+            if len(tail) < 2 or tail[-2] != "--format" or tail[-1] not in (tool, "claude", "plain"):
+                return False
+            tail = tail[:-2]
+        return (len(tail) == 8 and Path(tail[0]).name == "aml.py" and
+                tail[1:5] == [action, "--repo", repo.as_posix(), "--host"] and tail[6] == "--agent")
 
-    hooks_obj = data.setdefault("hooks", {})
+    def update(items, event, install):
+        result = []
+        inserted = False
+        for item in items:
+            if not owned(item, event):
+                result.append(item)
+            elif install and not inserted:
+                cmd = commands[event]
+                # Legacy Codex SessionStart used the identical Claude JSON envelope.
+                if tool == "codex" and event == start:
+                    old = shlex.split(item["command"], posix=os.name != "nt")
+                    new = shlex.split(cmd, posix=os.name != "nt")
+                    if old[:-1] == new[:-1] and old[-1] == "claude":
+                        cmd = item["command"]
+                result.append(dict(item, command=cmd))
+                inserted = True
+        return result, inserted
 
-    def strip_aml(entries: list[Any]) -> list[Any]:
-        cleaned = []
-        for entry in entries:
-            raw = json.dumps(entry)
-            if "aml.py" in raw and ("hook-start" in raw or "hook-stop" in raw):
+    grouped = data.get("hooks", {})
+    if not isinstance(grouped, dict):
+        raise ValueError("invalid hook groups")
+    had_groups = bool(grouped)
+    events = [start, "Stop"]
+    if tool == "codex":
+        events.append("UserPromptSubmit")
+    for event in events:
+        install = not remove and event in commands and tool != "antigravity"
+        groups = grouped.get(event, [])
+        if not isinstance(groups, list):
+            raise ValueError(f"invalid {event} groups")
+        keep = []
+        inserted = False
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                keep.append(group)
                 continue
-            cleaned.append(entry)
-        return cleaned
-
-    for evt in (start_event, stop_event):
-        if isinstance(hooks_obj.get(evt), list):
-            hooks_obj[evt] = strip_aml(hooks_obj[evt])
-
-    if not remove:
-        hooks_obj.setdefault(start_event, []).append(
-            {"matcher": "*", "hooks": [{"type": "command", "command": start_cmd}]}
-        )
-        hooks_obj.setdefault(stop_event, []).append(
-            {"matcher": "*", "hooks": [{"type": "command", "command": stop_cmd}]}
-        )
-
-    cfg_file.parent.mkdir(parents=True, exist_ok=True)
-    cfg_file.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return cfg_file.as_posix()
+            items, changed = update(group["hooks"], event, install and not inserted)
+            inserted |= changed
+            if items or not group["hooks"]:
+                keep.append(dict(group, hooks=items))
+        if install and not inserted:
+            new_group = {"hooks": [{"type": "command", "command": commands[event]}]}
+            if event == start:
+                new_group["matcher"] = "*"
+            keep.append(new_group)
+        if keep:
+            grouped[event] = keep
+        elif groups:
+            del grouped[event]
+    if grouped:
+        data["hooks"] = grouped
+    elif "hooks" in data and had_groups:
+        data.pop("hooks")
+    if tool == "antigravity":
+        namespace = "agent-memory-layers"
+        entries = data.get(namespace, {})
+        if not isinstance(entries, dict):
+            raise ValueError("invalid Antigravity hook namespace")
+        for event, command in commands.items():
+            items = entries.get(event, [])
+            if not isinstance(items, list):
+                raise ValueError(f"invalid {event} hooks")
+            keep, inserted = update(items, event, not remove)
+            if not remove and not inserted:
+                keep.append({"type": "command", "command": command, "timeout": 30 if event == start else 45})
+            if keep:
+                entries[event] = keep
+            elif items:
+                del entries[event]
+        if entries:
+            data[namespace] = entries
+        else:
+            data.pop(namespace, None)
+    write_object(path, data)
+    return path.as_posix()
 
 
 def cmd_install(args: argparse.Namespace) -> int:
@@ -1013,21 +1156,19 @@ def cmd_install(args: argparse.Namespace) -> int:
         return 1
     target_file = Path(os.path.expanduser(target_str)).resolve()
 
+    check_label(host)
+    check_label(agent_id)
+    check_hook_destination(repo)
+    id_file = aml_home() / "identity.json"
+    identities = read_object(id_file)
+    if not isinstance(identities.get("tools", {}), dict):
+        raise ValueError("invalid tool identity data")
     py_cmd = resolve_python_cmd()
     block = render_bootstrap_block(repo, host, agent_id, py_cmd)
-    upsert_block(target_file, block)
     hook_path = configure_tool_hooks(tool, repo, host, agent_id, py_cmd, remove=False)
+    upsert_block(target_file, block)
     install_git_pre_push(repo, Path(__file__).resolve())
 
-    id_dir = aml_home()
-    id_dir.mkdir(parents=True, exist_ok=True)
-    id_file = id_dir / "identity.json"
-    identities: dict[str, Any] = {}
-    if id_file.is_file():
-        try:
-            identities = json.loads(id_file.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            identities = {}
     identities["host"] = host
     identities.setdefault("tools", {})[tool] = {
         "agent_id": agent_id,
@@ -1036,7 +1177,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         "hooks_file": hook_path,
         "python": py_cmd,
     }
-    id_file.write_text(json.dumps(identities, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    write_object(id_file, identities)
 
     print(f"[aml] installed for tool='{tool}' as '{host}/{agent_id}'")
     print(f"  instruction : {target_file}")
@@ -1049,11 +1190,24 @@ def cmd_install(args: argparse.Namespace) -> int:
 def cmd_uninstall(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     tool = args.tool
-    target_str = args.target or TOOL_INSTRUCTION_DEFAULTS.get(tool)
-    if target_str:
-        removed = remove_block(Path(os.path.expanduser(target_str)).resolve())
-        print(f"[aml] instruction block removed={removed} ({target_str})")
+    identity_file = aml_home() / "identity.json"
+    identities = read_object(identity_file)
+    tools = identities.get("tools", {})
+    if not isinstance(tools, dict) or not isinstance(tools.get(tool, {}), dict):
+        raise ValueError("invalid tool identity data")
+    managed = tools.get(tool, {})
+    target_str = args.target or managed.get("instruction_file") or TOOL_INSTRUCTION_DEFAULTS.get(tool)
     hook_path = configure_tool_hooks(tool, repo, default_host(), tool, resolve_python_cmd(), remove=True)
+    if target_str and managed.get("repo", repo.as_posix()) == repo.as_posix():
+        target = Path(os.path.expanduser(target_str)).resolve()
+        if target.is_file():
+            text = target.read_text(encoding="utf-8")
+            block = text.partition(BOOTSTRAP_BEGIN)[2].partition(BOOTSTRAP_END)[0]
+            if f"Memory Root: `{repo.as_posix()}`" in block:
+                remove_block(target)
+        if managed and managed.get("instruction_file") == target.as_posix():
+            del tools[tool]
+            write_object(identity_file, identities)
     if hook_path:
         print(f"[aml] hooks cleaned ({hook_path})")
     return 0
@@ -1941,7 +2095,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hstart.add_argument("--repo", required=True)
     p_hstart.add_argument("--host")
     p_hstart.add_argument("--agent")
-    p_hstart.add_argument("--format", choices=["antigravity", "claude", "plain"], default="plain")
+    p_hstart.add_argument("--format", choices=["antigravity", "claude", "codex", "plain"], default="plain")
     p_hstart.set_defaults(func=cmd_hook_start)
 
     p_cap = sub.add_parser("capture", help="Create a collision-free append-only capture file")
