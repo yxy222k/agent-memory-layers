@@ -27,6 +27,11 @@ aml = _load_aml_module()
 
 
 def run_cli(*args: str) -> tuple[int, str, str]:
+    if args[0] == "search":
+        # Both Python and an optional rg child must write to the captured pipe.
+        proc = subprocess.run([sys.executable, "-B", str(AML_SCRIPT), *args],
+                              capture_output=True, text=True)
+        return proc.returncode, proc.stdout, proc.stderr
     out_buf = io.StringIO()
     err_buf = io.StringIO()
     parser = aml.build_parser()
