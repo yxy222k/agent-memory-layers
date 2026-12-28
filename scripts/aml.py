@@ -125,6 +125,9 @@ def load_config(repo: Path) -> dict[str, Any]:
     if (not isinstance(capture, dict) or set(capture) - {"require_body", "work_only"}
             or any(type(flag) is not bool for flag in capture.values())):
         raise ValueError("invalid capture_policy")
+    archived_products = cfg.get("archived_inbox_products", [])
+    if not isinstance(archived_products, list) or any(not isinstance(v, str) for v in archived_products):
+        raise ValueError("invalid archived_inbox_products")
     cfg["mode"] = detect_mode(repo, cfg)
     return cfg
 
@@ -270,7 +273,7 @@ def product_roots(repo: Path, cfg: dict[str, Any], product_filter: str | None = 
         return []
     out: list[tuple[str, Path]] = []
     for child in sorted(prod_base.iterdir()):
-        if not child.is_dir() or child.name.startswith((".", "_")):
+        if not safe_local(repo, child) or not child.is_dir() or child.name.startswith((".", "_")):
             continue
         if product_filter and child.name != product_filter:
             continue
@@ -413,6 +416,8 @@ def build_start_manifest(
     if is_gitcrypt_locked(repo):
         return "[aml] Memory repository is git-crypt LOCKED. Unlock before use."
     cfg = load_config(repo)
+    check_label(host)
+    check_label(agent_id)
     mode = cfg["mode"]
     warnings: list[str] = []
 
@@ -439,7 +444,7 @@ def build_start_manifest(
             if p.is_file():
                 read_now.append(p)
         matched = match_workspace_product(repo, cfg, cwd)
-        if matched and (repo / "products" / matched).is_dir():
+        if matched and matched in dict(product_roots(repo, cfg)):
             p_root = repo / "products" / matched
             for rel in ("AGENTS.md", "MEMORY.md"):
                 if (p_root / rel).is_file():
@@ -474,6 +479,7 @@ def build_start_manifest(
         )
 
     lines = [f"[aml] AGENT-MEMORY-LAYERS BOOTSTRAP — mode={mode} | identity={host}/{agent_id}"]
+    read_now = [f for f in read_now if safe_local(repo, f)]
     lines.extend(warnings)
     lines.append("=== READ-ON-START (injected context) ===")
     for p in read_now:
@@ -488,6 +494,8 @@ def build_start_manifest(
     )
     if local_only(cfg):
         lines.append("Local only. Never pull, push or publish this repository.")
+    if cfg.get("capture_policy", {}).get("work_only"):
+        lines.append("Work records only. Do not capture personal preferences or conversations.")
     lines.append(write_rule)
     return "\n".join(lines)
 
@@ -586,7 +594,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     note = sys.stdin.read() if args.body_stdin else args.body
     if note is not None:
         note = note.strip()
-        if not note or "\0" in note:
+        if not note or "\0" in note or not note_content(note):
             raise ValueError("empty or binary body")
     elif cfg.get("capture_policy", {}).get("require_body"):
         raise ValueError("provide --body or --body-stdin")
@@ -595,7 +603,18 @@ def cmd_capture(args: argparse.Namespace) -> int:
     date_iso = now.strftime("%Y-%m-%d")
     slug = sanitize_slug(args.slug or args.title)[:60]
 
-    if mode == "hub" and args.kind != "inbox":
+    scope_root(repo, cfg, args.product, args.tenant, new_partition=args.kind == "transcript")
+    event = ""
+    if args.kind == "revoke" or any(x is not None for x in (args.target, args.corrects, args.supplements)):
+        if mode != "hub" or not note or not note_content(note):
+            raise ValueError("events require a complete hub inbox note")
+        event = Inbox(repo, cfg).event(args)
+    if args.evidence and (args.kind != "anomaly" or any(
+            not re.fullmatch(r"[\w./-]+", e) or e.startswith("/") or ".." in Path(e).parts
+            for e in args.evidence)):
+        raise ValueError("expected anomaly evidence IDs or relative paths")
+
+    if mode == "hub" and args.kind not in ("inbox", "revoke"):
         if not args.product:
             sys.stderr.write("[aml] --product <slug> is required for transcript/anomaly in hub mode (or use --kind inbox).\n")
             return 1
@@ -606,7 +625,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     else:
         base = repo
 
-    if args.kind == "inbox":
+    if args.kind in ("inbox", "revoke"):
         out_dir = repo / "inbox" if mode == "hub" else repo / "transcripts"
         out_path = out_dir / f"{ts}-{host}-{agent}-{slug}.md"
         body = (
@@ -656,7 +675,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
             f"scope: {scope}\n"
             f"software_version: \"{args.version or 'v0.0.0'}\"\n"
             f"asset_ids: []\n"
-            f"evidence: []\n"
+            f"evidence: {json.dumps(args.evidence or [], ensure_ascii=False)}\n"
             f"created_at: \"{date_iso}\"\n"
             f"---\n\n"
             f"# [Open] {args.title}\n\n"
@@ -668,11 +687,11 @@ def cmd_capture(args: argparse.Namespace) -> int:
     if len(out_path.name.encode()) > 255 or not safe_local(repo, out_path):
         raise ValueError("unsafe capture path")
     header, template = body.rsplit("\n---\n", 1)
-    if args.kind != "inbox":
+    if args.kind not in ("inbox", "revoke"):
         header += f"\nhost: {host}\nagent: {agent}"
     if args.tenant and args.kind != "anomaly":
         header += f"\nscope: tenant:{args.tenant}"
-    header += "\ncapture_format: aml-v1"
+    header += "\ncapture_format: aml-v1" + event
     if note is None:
         header += "\ndraft: true"
         content = template
@@ -710,7 +729,7 @@ def safe_append_globs(repo: Path, cfg: dict[str, Any]) -> list[str]:
 def scan_secrets_in_files(files: list[Path], base: Path) -> list[str]:
     issues: list[str] = []
     for path in files:
-        if not path.is_file():
+        if not safe_local(base, path) or not path.is_file():
             continue
         try:
             content = path.read_text(encoding="utf-8", errors="replace")
@@ -754,6 +773,8 @@ def commit_new_notes(repo: Path, cfg: dict[str, Any], host: str, agent: str) -> 
 
     untracked = new_paths("ls-files", "--others", "--exclude-standard")
     staged = new_paths("diff", "--cached", "--no-renames", "--diff-filter=A", "--name-only")
+    history = Inbox(repo, cfg)
+    history.require_valid()
     selected = []
     for name in sorted(untracked | staged):
         path = repo / name
@@ -766,7 +787,17 @@ def commit_new_notes(repo: Path, cfg: dict[str, Any], host: str, agent: str) -> 
         if (meta.get("capture_format") != "aml-v1" or meta.get("draft")
                 or (meta.get("host"), meta.get("agent")) != (host, agent)):
             continue
-        if (not meta.get("id") or not text.partition("\n---\n")[2].strip()
+        if not visible(meta, cfg, Inbox.scope(meta)[1]):
+            continue
+        if path.parent == repo / "inbox":
+            if meta.get("id") in history.hidden and not meta.get("action"):
+                continue
+            if meta.get("action") and meta.get("target") in history.records:
+                target = history.records[meta["target"]][0].relative_to(repo).as_posix()
+                if target in untracked or target in staged:
+                    # Do not publish a withdrawal with a missing target.
+                    return 1, "inbox event targets uncommitted history, review both records locally"
+        if (not meta.get("id") or not note_content(text)
                 or any(pattern.search(text) for _, pattern in SECRET_PATTERNS)):
             return 1, "invalid capture, no changes staged"
         if name in staged and git_cmd(repo, "diff", "--quiet", "--", name)[0]:
@@ -1033,92 +1064,202 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def allowed_search_paths(
-    repo: Path,
-    cfg: dict[str, Any],
-    product: str | None,
-    tenant: str | None,
-) -> list[Path]:
-    paths: list[Path] = []
-    public_subs = ("AGENTS.md", "MEMORY.md", "1_theory", "2_calibration", "3_skills", "4_anomalies", "transcripts")
-
+def scope_root(repo, cfg, product, tenant=None, *, new_partition=False):
+    root = repo
     if cfg["mode"] == "hub":
-        ctrl = repo / "0_control"
-        if ctrl.is_dir():
-            paths.append(ctrl)
-        prods = product_roots(repo, cfg, product_filter=product)
-        if tenant and not product and len(prods) > 1:
-            sys.stderr.write("[aml] warning: --tenant requires --product in multi-product hub mode; tenant skipped.\n")
-            tenant = None
-        for _, p_root in prods:
-            for sub in public_subs:
-                cand = p_root / sub
-                if cand.exists():
-                    paths.append(cand)
-            if tenant:
-                t_dir = p_root / "tenants" / tenant
-                if t_dir.is_dir():
-                    paths.append(t_dir)
-                else:
-                    sys.stderr.write(f"[aml] warning: tenant '{tenant}' not found under {p_root}; searching public layers.\n")
-    else:
-        for sub in public_subs:
-            cand = repo / sub
-            if cand.exists():
-                paths.append(cand)
+        if tenant and not product:
+            raise ValueError("tenant requires a product in hub mode")
+        if product:
+            check_label(product)
+            root = repo / "products" / product
+            if not safe_local(repo, root) or not root.is_dir():
+                raise ValueError("unknown product")
+    if tenant:
+        check_label(tenant)
+        partition = root / "tenants" / tenant
+        if not safe_local(repo, partition) or (not new_partition and not partition.is_dir()):
+            raise ValueError("unknown tenant")
+    return root
+
+
+def archived(repo, cfg, product, tenant=None):
+    if not product or tenant or cfg["mode"] != "hub":
+        return False
+    check_label(product)
+    folder = repo / "products" / product
+    return (product in cfg.get("archived_inbox_products", [])
+            and safe_local(repo, folder) and not folder.exists())
+
+
+def visible(meta, cfg, tenant=None):
+    if (meta.get("draft") or meta.get("valid_run") is False
+            or meta.get("status") in ("withdrawn", "revoked", "superseded", "invalid", "stale")):
+        return False
+    if cfg.get("capture_policy", {}).get("work_only") and (
+        meta.get("kind") in ("preference", "personal") or meta.get("personal") is True
+    ):
+        return False
+    scope = meta.get("scope", "global")
+    return ((scope == "global" or (tenant and scope == "tenant:" + tenant))
+            and all(not meta.get(k) or meta[k] == tenant for k in ("tenant", "tenant_hint", "tenant_id")))
+
+
+def public_path(repo, path):
+    return (safe_local(repo, path) and path.is_file()
+            and not any(part.startswith(".") for part in path.relative_to(repo).parts)
+            and not path.name.lower().endswith(".local.md")
+            and path.name.lower() not in {"auth.json", "credentials.json"})
+
+
+def note_content(text):
+    body = text.partition("\n---\n")[2] if text.startswith("---\n") else text
+    placeholders = {"- Context / Version / Asset IDs:", "- Observation:", "- Evidence path:", "-"}
+    return any(line.strip() and not line.strip().startswith("#") and line.strip() not in placeholders
+               for line in body.splitlines())
+
+
+class Inbox:
+    """Resolve append-only events within one exact (product, tenant) partition."""
+    def __init__(self, repo, cfg):
+        self.cfg = cfg
+        self.records = {}
+        self.hidden = set()
+        self.errors = []
+        folder = repo / "inbox"
+        if cfg["mode"] != "hub" or not safe_local(repo, folder):
+            return
+        for path in sorted(folder.glob("*.md")):
+            if path.name == "README.md" or not public_path(repo, path):
+                continue
+            text = path.read_text(encoding="utf-8")
+            meta = parse_frontmatter(text)
+            key = meta.get("id") or path.name
+            if not isinstance(key, str) or key in self.records:
+                self.errors.append(f"invalid or duplicate inbox ID in {path.name}")
+                continue
+            self.records[key] = (path, meta, note_content(text))
+        for key, (path, meta, filled) in self.records.items():
+            action = meta.get("action")
+            if action not in ("revoke", "correct", "supplement"):
+                continue
+            target = meta.get("target")
+            old = self.records.get(target) if isinstance(target, str) else None
+            if (not old or key == target or old[1].get("action") == "revoke"
+                    or self.scope(old[1]) != self.scope(meta) or not filled
+                    or not visible(meta, cfg, self.scope(meta)[1])):
+                self.errors.append(f"invalid inbox event in {path.name}")
+                continue
+            self.hidden.add(target)
+
+    @staticmethod
+    def scope(meta):
+        scope = str(meta.get("scope", "global"))
+        tenant = scope[7:] if scope.startswith("tenant:") else None
+        return (meta.get("product_hint") or "", tenant or meta.get("tenant") or
+                meta.get("tenant_id") or meta.get("tenant_hint") or None)
+
+    def require_valid(self):
+        if self.errors:
+            raise ValueError("invalid inbox history, run aml check")
+
+    def entries(self, product=None, tenant=None):
+        self.require_valid()
+        for key, (path, meta, filled) in self.records.items():
+            if (key not in self.hidden and meta.get("action") != "revoke" and filled
+                    and (not product or meta.get("product_hint") == product)
+                    and visible(meta, self.cfg, tenant)):
+                yield path
+
+    def event(self, args):
+        self.require_valid()
+        if args.kind == "revoke":
+            if not args.target or args.supplements or args.corrects:
+                raise ValueError("revoke requires one --target")
+            action, key = "revoke", args.target
+        elif args.kind != "inbox" or args.target:
+            raise ValueError("only inbox allows corrections or supplements")
+        elif args.supplements:
+            action = "supplement"
+            key = next((k for k, row in self.records.items() if row[0].name == args.supplements), "")
+        else:
+            action, key = "correct", args.corrects
+        check_label(key)
+        if key not in self.records or key in self.hidden:
+            raise ValueError("unknown or inactive target")
+        _, meta, filled = self.records[key]
+        if (self.scope(meta) != (args.product or "", args.tenant)
+                or meta.get("action") == "revoke" or not visible(dict(meta, draft=False), self.cfg, args.tenant)
+                or (action == "supplement") != (bool(meta.get("draft")) or not filled)):
+            raise ValueError("ineligible target or scope mismatch")
+        return f"\naction: {action}\ntarget: {key}"
+
+
+def allowed_search_paths(repo, cfg, product, tenant):
+    if archived(repo, cfg, product, tenant):
+        return list(Inbox(repo, cfg).entries(product))
+    scope_root(repo, cfg, product, tenant)
+    paths = []
+    if cfg["mode"] == "hub":
+        paths.append(repo / "0_control")
+        paths.extend(Inbox(repo, cfg).entries(product, tenant))
+    for _, root in product_roots(repo, cfg, product_filter=product):
+        paths.extend(root / name for name in ("AGENTS.md", "MEMORY.md", "1_theory",
+                     "2_calibration", "3_skills", "4_anomalies", "transcripts"))
         if tenant:
-            t_dir = repo / "tenants" / tenant
-            if t_dir.is_dir():
-                paths.append(t_dir)
-            else:
-                sys.stderr.write(f"[aml] warning: tenant '{tenant}' not found under {repo}; searching public layers.\n")
-    return paths
+            paths.append(root / "tenants" / tenant)
+    return [p for p in paths if safe_local(repo, p) and p.exists()]
+
+
+def searchable(repo, cfg, product, tenant):
+    for root in allowed_search_paths(repo, cfg, product, tenant):
+        files = [root] if root.is_file() else sorted(root.rglob("*"))
+        for path in files:
+            if not public_path(repo, path) or (product and path == repo / "0_control/INDEX.md"):
+                continue
+            with path.open("rb") as stream:
+                if b"\0" in stream.read(4096):
+                    continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if visible(parse_frontmatter(text), cfg, tenant):
+                yield path, text
 
 
 def cmd_search(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
-    if not repo.is_dir():
-        sys.stderr.write(f"[aml] repository directory not found: {repo}\n")
-        return 1
+    if not repo.is_dir() or is_gitcrypt_locked(repo):
+        raise ValueError("missing or locked repository")
     cfg = load_config(repo)
-    paths = allowed_search_paths(repo, cfg, args.product, args.tenant)
-    if not paths:
-        sys.stderr.write(f"[aml] no searchable memory layers found in {repo}\n")
-        return 1
-
-    rg_bin = shutil.which("rg")
-    if rg_bin:
-        res = subprocess.run(
-            [
-                rg_bin,
-                "--line-number",
-                "--smart-case",
-                "--glob",
-                "!.env*",
-                "--glob",
-                "!*.local.md",
-                args.query,
-                *[str(p) for p in paths],
-            ]
-        )
-        return res.returncode
-
-    flags = 0 if any(ch.isupper() for ch in args.query) else re.IGNORECASE
-    rx = re.compile(args.query, flags)
-    hits = 0
-    for target in paths:
-        files = [target] if target.is_file() else sorted(target.rglob("*"))
-        for f in files:
-            if not f.is_file() or f.name.startswith(".env") or f.name.endswith(".local.md"):
-                continue
-            try:
-                for lineno, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                    if rx.search(line):
-                        print(f"{f.as_posix()}:{lineno}:{line}")
-                        hits += 1
-            except OSError:
-                continue
-    return 0 if hits > 0 else 1
+    rg = shutil.which("rg")
+    hits = False
+    files = searchable(repo, cfg, args.product, args.tenant)
+    if rg:
+        # Apply the same file-level policy before either backend sees any input.
+        batch = []
+        def run_batch(paths):
+            return subprocess.run([rg, "--no-config", "--line-number", "--smart-case",
+                                   "--with-filename", "--", args.query, *paths]).returncode
+        for path, _ in files:
+            batch.append(str(path))
+            if sum(map(len, batch)) >= 12000:
+                rc = run_batch(batch)
+                if rc > 1 or rc < 0:
+                    return rc
+                hits |= rc == 0
+                batch.clear()
+        if batch:
+            rc = run_batch(batch)
+            if rc > 1 or rc < 0:
+                return rc
+            hits |= rc == 0
+    else:
+        flags = 0 if any(ch.isupper() for ch in args.query) else re.IGNORECASE
+        rx = re.compile(args.query, flags)
+        for path, text in files:
+            for number, line in enumerate(text.splitlines(), 1):
+                if rx.search(line):
+                    print(f"{path.as_posix()}:{number}:{line}")
+                    hits = True
+    return 0 if hits else 1
 
 
 # ---------------------------------------------------------------------------
@@ -1191,6 +1332,9 @@ def check_product_tree(
     for md in md_files:
         rel_p = md.relative_to(p_root)
         rel_repo = md.relative_to(repo).as_posix()
+        if not safe_local(repo, md):
+            problems.append(f"{prefix}{rel_repo}: unsafe entry")
+            continue
         text = md.read_text(encoding="utf-8", errors="replace")
 
         # Cross-tenant isolation check
@@ -1309,6 +1453,7 @@ def run_check(repo: Path, product_filter: str | None = None) -> list[str]:
         for f in sorted(repo.rglob("*.md"))
         if ".dream-worktree" not in f.parts and ".git" not in f.parts
     ]
+    problems.extend(Inbox(repo, cfg).errors)
     problems.extend(scan_secrets_in_files(all_md, repo))
 
     all_stale: set[str] = set()
@@ -1392,12 +1537,19 @@ def cmd_check_push(args: argparse.Namespace) -> int:
 def compute_citation_stats(repo: Path, cfg: dict[str, Any], product_filter: str | None = None) -> list[tuple[str, int]]:
     counts: dict[str, int] = {}
     roots = [p for _, p in product_roots(repo, cfg, product_filter=product_filter)]
+    pending = list(Inbox(repo, cfg).entries(product_filter))
+    if pending:
+        roots.append(repo / "inbox")
     for p_root in roots:
-        for md in p_root.rglob("*.md"):
+        for md in (pending if p_root == repo / "inbox" else p_root.rglob("*.md")):
+            if not public_path(repo, md) or "tenants" in md.relative_to(repo).parts:
+                continue
             if ".dream-worktree" in md.parts or is_template_or_doc(md.relative_to(p_root)):
                 continue
             text = md.read_text(encoding="utf-8", errors="replace")
             meta = parse_frontmatter(text)
+            if not visible(meta, cfg):
+                continue
             own_id = str(meta.get("id") or "")
             for ref in ID_REF_RE.findall(text):
                 if ref != own_id and "____" not in ref:
@@ -1414,7 +1566,7 @@ def generate_triage_markdown(repo: Path, cfg: dict[str, Any], product_filter: st
     lines = [f"# Pre-Dream Triage Summary ({dt.datetime.now().strftime('%Y-%m-%d %H:%M')})\n"]
 
     if cfg["mode"] == "hub" and (repo / "inbox").is_dir():
-        inbox_items = sorted(f for f in (repo / "inbox").glob("*.md") if f.name != "README.md")
+        inbox_items = list(Inbox(repo, cfg).entries(product_filter))
         lines.append("## 1. Pending Global Inbox Captures")
         if inbox_items:
             for item in inbox_items:
@@ -1425,21 +1577,24 @@ def generate_triage_markdown(repo: Path, cfg: dict[str, Any], product_filter: st
             lines.append("- None")
         lines.append("")
 
+    def pending_entry(path):
+        return public_path(repo, path) and visible(parse_frontmatter(path.read_text(encoding="utf-8")), cfg)
+
     lines.append("## 2. Product Transcripts, Open Anomalies & Unchecked Cascades")
     for slug, p_root in product_roots(repo, cfg, product_filter=product_filter):
         trs = sorted(
             f for f in (p_root / "transcripts").glob("*.md")
-            if not f.name.startswith("_") and f.name != "README.md"
+            if not f.name.startswith("_") and f.name != "README.md" and pending_entry(f)
         ) if (p_root / "transcripts").is_dir() else []
         opens = sorted(
             f for f in (p_root / "4_anomalies" / "open").glob("*.md")
-            if not f.name.startswith("_")
+            if not f.name.startswith("_") and pending_entry(f)
         ) if (p_root / "4_anomalies" / "open").is_dir() else []
         pending_cascades: list[Path] = []
         res_dir = p_root / "4_anomalies" / "resolved"
         if res_dir.is_dir():
             for rf in sorted(res_dir.glob("*.md")):
-                if rf.name.startswith("_"):
+                if rf.name.startswith("_") or not pending_entry(rf):
                     continue
                 meta = parse_frontmatter(rf.read_text(encoding="utf-8", errors="replace"))
                 if meta.get("cascade_checked") is False:
@@ -1791,7 +1946,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cap = sub.add_parser("capture", help="Create a collision-free append-only capture file")
     p_cap.add_argument("--repo", default=".")
-    p_cap.add_argument("--kind", choices=["inbox", "transcript", "anomaly"], required=True)
+    p_cap.add_argument("--kind", choices=["inbox", "transcript", "anomaly", "revoke"], required=True)
     p_cap.add_argument("--product", help="Target product slug (hub mode)")
     p_cap.add_argument("--tenant", help="Optional tenant code")
     p_cap.add_argument("--version", help="Software/firmware version")
@@ -1802,6 +1957,11 @@ def build_parser() -> argparse.ArgumentParser:
     source = p_cap.add_mutually_exclusive_group()
     source.add_argument("--body")
     source.add_argument("--body-stdin", action="store_true")
+    event = p_cap.add_mutually_exclusive_group()
+    event.add_argument("--target", help="Inbox ID to revoke")
+    event.add_argument("--corrects", help="Inbox ID replaced by this complete note")
+    event.add_argument("--supplements", help="Filename of the incomplete inbox note")
+    p_cap.add_argument("--evidence", action="append", help="Anomaly evidence ID or relative path")
     p_cap.set_defaults(func=cmd_capture)
 
     p_sync = sub.add_parser("sync", help="Commit and push safe append-only capture directories")

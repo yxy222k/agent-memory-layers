@@ -120,3 +120,13 @@
 1. **凭证零明文**：私钥、API Token、登录口令严禁进入任何 Markdown 或提交信息，统一引用环境变量。
 2. **多产品与多租户目录白名单检索**：通过 `aml search [--product <slug>] [--tenant <code>]` 限定检索域，禁止跨客户现场裸跑全库搜索。
 3. **私有实例防误推公开远端**：私有库开启 `"private_instance": true` 后，`pre-push` 钩子自动拦截向公开模板仓库的任何推送。
+
+## Inbox lifecycle and scope
+
+Hub search includes complete inbox notes. A product filter requires an exact product hint in the inbox and omits the global routing table. A tenant filter in a hub requires a valid product. A new tenant partition can be initialized by its first transcript. A configured list of archived_inbox_products allows read-only historical lookup after a product directory disappears. Existing products take precedence.
+
+Inbox corrections, supplements and withdrawals reference an existing record in the same partition. An incomplete legacy note can be addressed by filename. Each replacement is a complete new record. Withdrawing a replacement does not revive earlier text. Commit the original before referencing it. Sync stops for local review if an event would leave a missing target. These filters are not a Git history eraser. Remove historical records and their dependent events together during offline review.
+
+Search, triage and citation statistics ignore drafts, invalid runs and withdrawn entries. Triage and statistics omit tenant-only material. Startup lists navigation files and does not inject raw inbox text. Drafts, manual files and older captures without ownership metadata require manual review. The optional capture_policy.work_only flag filters records explicitly marked personal or preference and sets a work-only instruction. It does not classify free text.
+
+For anomalies, pass --evidence for each supporting ID or relative Markdown path. Existing check requirements still apply before promotion.
