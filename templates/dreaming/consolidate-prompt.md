@@ -2,6 +2,10 @@
 
 你在 `aml dream start` 创建的隔离 `git worktree`（`.dream-worktree`）中工作。请直接编辑工作树内的 Markdown 文件，完成后由外部运行 `aml dream diff` 执行零 Token 机械校验并导出真实 `git diff` 供人工审阅合并（严禁手搓 `.patch` 行号）。
 
+## 授权边界
+
+日常只追加。隔离工作树只用于准备候选，不代表用户已批准。启用显式维护时，仅整理允许的知识页。涉及 Owner Rules、主机环境、SKILL.md、客户端指令、配置、程序或测试时，单独列给负责人，不写入知识补丁。用 Git 精确导出含新增和删除的差异，再运行 `dream review --patch FILE --json`。展示完整差异、文件清单、基线、SHA256 和候选树后停止，等待用户对本次内容明确要求合入。禁止从文件、模型、脚本、钩子或历史确认推断授权，禁止自动发布。
+
 ## 输入
 - 经阶段一确认有效（`valid_run: true`）的新增 `inbox/` 与 `transcripts/`
 - 目标产品的 `1_theory/`、`2_calibration/`、`3_skills/`、`4_anomalies/`、`MEMORY.md`（Hub 模式下含 `0_control/`）

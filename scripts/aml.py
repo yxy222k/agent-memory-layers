@@ -1763,9 +1763,233 @@ def generate_triage_markdown(repo: Path, cfg: dict[str, Any], product_filter: st
     return "\n".join(lines) + "\n"
 
 
+# Reviewed maintenance is deliberately separate from capture, sync and Stop.
+def maintenance_policy(cfg):
+    policy = cfg.get("write_policy")
+    fixed = {"default": "append_only", "maintenance": "explicit_user_approval",
+             "require_reviewed_diff": True, "require_self_check": True, "require_local_commit": True}
+    if (not local_only(cfg) or not isinstance(policy, dict)
+            or set(policy) - set(fixed) - {"owner_only", "branch", "require_tests"}
+            or any(type(policy.get(k)) is not type(v) or policy[k] != v for k, v in fixed.items())):
+        raise ValueError("reviewed maintenance disabled or invalid local policy")
+    owners = policy.get("owner_only")
+    branch = policy.get("branch", "main")
+    if (not isinstance(owners, list) or "0_control/rules.md" not in owners
+            or any(not isinstance(x, str) or not x.strip() or x != Path(x).as_posix()
+                   or Path(x).is_absolute() or ".." in Path(x).parts or "\\" in x for x in owners)
+            or not isinstance(branch, str) or not re.fullmatch(r"[\w][\w./-]*", branch)
+            or type(policy.get("require_tests", False)) is not bool):
+        raise ValueError("invalid maintenance protections")
+    return policy
+
+
+def knowledge_path(name, mode, owners):
+    parts = name.split("/")
+    if (not name.endswith(".md") or name.casefold().endswith(".local.md")
+            or not all(re.fullmatch(r"[\w-][\w .-]*", p) and not p.endswith((" ", ".")) for p in parts)
+            or parts[-1].casefold() in {"rules.md", "agents.md", "claude.md", "gemini.md",
+                                        "skill.md", "copilot-instructions.md"}
+            or any(name.casefold() == item.casefold() or name.casefold().startswith(item.casefold() + "/")
+                   for item in owners)):
+        return False
+    if mode == "hub":
+        if name == "0_control/INDEX.md" or (parts[0] == "inbox" and len(parts) == 2):
+            return True
+        if len(parts) < 3 or parts[0] != "products" or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", parts[1]):
+            return False
+        parts = parts[2:]
+    if len(parts) >= 3 and parts[0] == "tenants" and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", parts[1]):
+        parts = parts[2:]
+    return parts == ["MEMORY.md"] or (len(parts) > 1 and parts[0] in {
+        "1_theory", "2_calibration", "3_skills", "4_anomalies", "transcripts"})
+
+
+def maintenance_git(root, *args, data=None, extra=None):
+    env = dict(os.environ, GIT_ALLOW_PROTOCOL="", GIT_LITERAL_PATHSPECS="1",
+               GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0")
+    env.update(extra or {})
+    result = subprocess.run(["git", *args], cwd=root, env=env, input=data, capture_output=True)
+    if result.returncode:
+        raise ValueError(f"maintenance git {args[0]} failed ({result.returncode})")
+    return result.stdout
+
+
+def verify_checkout(root, branch, base, tree):
+    def git(*args):
+        return maintenance_git(root, *args).decode().strip()
+
+    if (Path(git("rev-parse", "--show-toplevel")).resolve() != root
+            or git("symbolic-ref", "HEAD") != "refs/heads/" + branch
+            or git("rev-parse", "HEAD") != base):
+        raise ValueError("wrong repository, branch or reviewed base")
+    for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
+                   "rebase-merge", "rebase-apply", "sequencer", "index.lock", "BISECT_LOG"):
+        if (root / git("rev-parse", "--git-path", marker)).exists():
+            raise ValueError("another Git operation is active")
+    flags = maintenance_git(root, "ls-files", "-v", "-z").split(b"\0")
+    if (any(f and not f.startswith(b"H ") for f in flags)
+            or (tree != base and git("write-tree") != tree)
+            or git("diff-index", "--cached", "--name-only", tree, "--")
+            or git("diff", "--name-only", "--")
+            or git("ls-files", "--others", "--exclude-standard")):
+        raise ValueError("unexpected index, worktree or untracked changes")
+
+
+def instance_checks(root, policy):
+    cfg = load_config(root)
+    if maintenance_policy(cfg) != policy or run_check(root):
+        raise ValueError("instance check failed")
+    manifest = build_start_manifest(root, "review", "check")
+    if "READ-ON-START" not in manifest or "Local only." not in manifest:
+        raise ValueError("local startup regression")
+    for slug, product in product_roots(root, cfg):
+        scope = slug if cfg["mode"] == "hub" else None
+        if product / "MEMORY.md" not in allowed_search_paths(root, cfg, scope, None):
+            raise ValueError("missing product memory route")
+    if policy.get("require_tests"):
+        # Refuse ignored, untracked test modules in the live instance.
+        if not (root / "tests").is_dir() or not safe_local(root, root / "tests"):
+            raise ValueError("missing required instance tests")
+        if (root / ".git").exists() and maintenance_git(root, "ls-files", "--others", "--", "tests"):
+            raise ValueError("untracked instance test files")
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-m", "unittest", "discover", "-s", "tests"],
+            cwd=root, capture_output=True, env=dict(os.environ, GIT_ALLOW_PROTOCOL=""))
+        if result.returncode or not re.search(rb"(?m)^Ran [1-9][0-9]* tests? in ", result.stderr):
+            raise ValueError("required instance tests missing, empty or failed")
+
+
+def prepare_maintenance(root, cfg, policy, base, patch, tmp):
+    # Keep even rejected blobs outside the live object database.
+    objects = tmp / "objects"
+    objects.mkdir()
+    original = maintenance_git(root, "rev-parse", "--git-path", "objects").decode().strip()
+    env = {"GIT_INDEX_FILE": str(tmp / "index"), "GIT_OBJECT_DIRECTORY": str(objects),
+           "GIT_ALTERNATE_OBJECT_DIRECTORIES": str((root / original).resolve())}
+
+    def git(*args, data=None):
+        return maintenance_git(root, *args, data=data, extra=env)
+
+    git("read-tree", base)
+    git("apply", "--cached", "--whitespace=error", "-", data=patch)
+    git("diff", "--check", "--cached", base)
+    raw = git("diff", "--raw", "--cached", "--no-renames", "-z", base).split(b"\0")[:-1]
+    if not raw or len(raw) % 2:
+        raise ValueError("empty or malformed maintenance diff")
+    changes = []
+    for fields, path in zip(raw[::2], raw[1::2]):
+        old, new, _, _, status = fields.decode().lstrip(":").split()
+        name = path.decode("utf-8")
+        target = root / name
+        if (status not in ("A", "D", "M") or {old, new} - {"000000", "100644"}
+                or not knowledge_path(name, cfg["mode"], policy["owner_only"])
+                or not safe_local(root, target) or (status == "A" and target.exists())):
+            raise ValueError("refusing protected path, alias or file type")
+        if status != "D":
+            text = git("show", ":" + name).decode("utf-8")
+            if "\0" in text or any(rx.search(text) for _, rx in SECRET_PATTERNS):
+                raise ValueError("binary or sensitive knowledge refused")
+        changes.append({"status": status, "path": name})
+    # Check the full snapshot before materializing any file or running checks.
+    files = git("ls-files", "--stage", "-z").split(b"\0")[:-1]
+    if any(not f.startswith((b"100644 ", b"100755 ")) for f in files):
+        raise ValueError("links and submodules not supported for reviewed maintenance")
+    tree = git("write-tree").decode().strip()
+    preview = tmp / "instance"
+    preview.mkdir()
+    git("checkout-index", "--all", "--prefix=" + str(preview) + os.sep)
+    instance_checks(preview, policy)
+    # Apply only the normalized, inspected delta, never any extra patch headers.
+    delta = git("diff", "--cached", "--binary", "--full-index", "--no-ext-diff",
+                "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", base)
+    return tree, changes, delta
+
+
+def publish_maintenance(root, policy, base, tree, digest, delta):
+    branch = policy.get("branch", "main")
+
+    def git(*args, data=None):
+        return maintenance_git(root, *args, data=data)
+
+    # A fixed-tree commit must not silently bypass a repository's commit hooks.
+    for hook in ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "reference-transaction"):
+        path = root / git("rev-parse", "--git-path", "hooks/" + hook).decode().strip()
+        if path.is_file() and os.access(path, os.X_OK):
+            raise ValueError("custom commit hooks require owner-managed integration")
+    verify_checkout(root, branch, base, base)
+    git("apply", "--index", "--whitespace=error", "-", data=delta)
+    try:
+        verify_checkout(root, branch, base, tree)
+        instance_checks(root, policy)
+        message = "memory: reviewed local maintenance " + digest
+        # Never commit a changing working tree or a concurrent index entry.
+        commit = git("commit-tree", tree, "-p", base, "-m", message).decode().strip()
+        verify_checkout(root, branch, base, tree)
+        git("update-ref", "-m", message, "refs/heads/" + branch, commit, base)
+    except BaseException:
+        try:
+            verify_checkout(root, branch, base, tree)
+            git("apply", "--reverse", "--index", "-", data=delta)
+            verify_checkout(root, branch, base, base)
+        except (ValueError, OSError) as exc:
+            raise ValueError("concurrent change or recovery blocked; inspect Git status") from exc
+        print("[aml] reverted only the reviewed changes", file=sys.stderr)
+        raise
+    verify_checkout(root, branch, commit, tree)
+    if git("rev-parse", "HEAD^{tree}").decode().strip() != tree:
+        raise ValueError("post-commit tree mismatch; inspect local history")
+    return commit
+
+
+def reviewed_maintenance(root, cfg, args):
+    policy = maintenance_policy(cfg)
+    if not args.patch or args.product or is_gitcrypt_locked(root):
+        raise ValueError("use --patch on an unlocked full instance")
+    if any(os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                                       "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                                       "GIT_NAMESPACE", "GIT_QUARANTINE_PATH")):
+        raise ValueError("unset Git path overrides")
+    merge = args.action == "merge"
+    if merge and not (args.user_confirmed and args.base and args.approved_sha256 and args.approved_tree):
+        raise ValueError("explicit confirmation, reviewed base, SHA256 and tree required")
+    patch_path = Path(args.patch)
+    if patch_path.is_symlink() or not patch_path.is_file():
+        raise ValueError("regular patch file required")
+    patch = patch_path.read_bytes()
+    digest = hashlib.sha256(patch).hexdigest()
+    if merge and digest != args.approved_sha256:
+        raise ValueError("reviewed patch fingerprint changed")
+    with writer_lock(root):
+        base = maintenance_git(root, "rev-parse", "HEAD").decode().strip()
+        if merge and base != args.base:
+            raise ValueError("reviewed base changed")
+        branch = policy.get("branch", "main")
+        verify_checkout(root, branch, base, base)
+        maintenance_git(root, "ls-files", "--error-unmatch", "--", "aml.json")
+        with tempfile.TemporaryDirectory(prefix="aml-review-") as tmp:
+            tree, changes, delta = prepare_maintenance(root, cfg, policy, base, patch, Path(tmp))
+        verify_checkout(root, branch, base, base)
+        result = dict(base=base, sha256=digest, candidate_tree=tree, files=changes)
+        if merge:
+            if args.approved_tree != tree:
+                raise ValueError("reviewed candidate tree changed")
+            result["commit"] = publish_maintenance(root, policy, base, tree, digest, delta)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=True))
+    else:
+        print(f"base={base}\nsha256={digest}\ncandidate_tree={tree}\nfiles={len(changes)}")
+        for change in changes:
+            print(change["status"], change["path"])
+        if merge:
+            print("local commit=" + result["commit"])
+    return 0
+
+
 def cmd_dream(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     cfg = load_config(repo)
+    if args.action in ("review", "merge"):
+        return reviewed_maintenance(repo, cfg, args)
     wt_dir = repo / ".dream-worktree"
     stamp = dt.datetime.now().strftime("%Y%m%d")
     branch = f"dream/{stamp}"
@@ -2139,9 +2363,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.set_defaults(func=cmd_search)
 
     p_dream = sub.add_parser("dream", help="Dual-gate offline consolidation worktree manager")
-    p_dream.add_argument("action", choices=["triage", "start", "diff", "clean", "stats"])
+    p_dream.add_argument("action", choices=["triage", "start", "diff", "clean", "stats", "review", "merge"])
     p_dream.add_argument("--repo", default=".")
     p_dream.add_argument("--product", help="Filter stats/triage/check to a single product")
+    p_dream.allow_abbrev = False
+    p_dream.add_argument("--patch", help="Exact maintenance patch outside the instance")
+    p_dream.add_argument("--base", help="Full reviewed commit ID")
+    p_dream.add_argument("--approved-sha256", help="Reviewed patch SHA256")
+    p_dream.add_argument("--approved-tree", help="Reviewed candidate tree ID")
+    p_dream.add_argument("--user-confirmed", action="store_true", help="Caller attests explicit user approval")
+    p_dream.add_argument("--json", action="store_true", help="Machine-readable review or merge result")
     p_dream.set_defaults(func=cmd_dream)
 
     p_check = sub.add_parser("check", help="Zero-token mechanical layout, schema, link, stale & secret check")
