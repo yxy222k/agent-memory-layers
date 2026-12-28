@@ -23,6 +23,9 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import tempfile
+import uuid
 import datetime as dt
 import json
 import os
@@ -100,18 +103,54 @@ def detect_mode(repo: Path, cfg: dict[str, Any]) -> str:
 def load_config(repo: Path) -> dict[str, Any]:
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     cfg_path = repo / "aml.json"
+    if cfg_path.is_symlink() or (cfg_path.exists() and not cfg_path.is_file()):
+        raise ValueError("unsafe configuration")
     if cfg_path.is_file():
         try:
             user_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(user_cfg, dict):
+                raise ValueError("expected an object")
             for k, v in user_cfg.items():
                 if isinstance(v, dict) and isinstance(cfg.get(k), dict):
                     cfg[k].update(v)
                 else:
                     cfg[k] = v
         except Exception as exc:  # noqa: BLE001
-            sys.stderr.write(f"[aml] warning: failed to parse {cfg_path}: {exc}\n")
+            raise ValueError("invalid aml.json, refusing policy fallback") from exc
+    sync = cfg.get("sync_policy", {"mode": "git_sync"})
+    capture = cfg.get("capture_policy", {})
+    if (not isinstance(sync, dict) or set(sync) != {"mode"}
+            or sync["mode"] not in ("git_sync", "local_only")):
+        raise ValueError("invalid sync_policy")
+    if (not isinstance(capture, dict) or set(capture) - {"require_body", "work_only"}
+            or any(type(flag) is not bool for flag in capture.values())):
+        raise ValueError("invalid capture_policy")
     cfg["mode"] = detect_mode(repo, cfg)
     return cfg
+
+
+def local_only(cfg: dict[str, Any]) -> bool:
+    return cfg.get("sync_policy", {}).get("mode") == "local_only"
+
+
+def safe_local(root: Path, path: Path) -> bool:
+    """Require literal descendants, including any not-yet-created components."""
+    try:
+        rel = path.relative_to(root)
+        if ".." in rel.parts or path.resolve() != path:
+            return False
+        for part in rel.parts:
+            root = root / part
+            if root.is_symlink() or getattr(root, "is_junction", lambda: False)():
+                return False
+        return True
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
+def check_label(value: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,126}", value) or value.endswith("."):
+        raise ValueError("invalid identity or scope")
 
 
 def sanitize_slug(text: str) -> str:
@@ -283,7 +322,7 @@ def install_git_pre_push(repo: Path, script_self: Path) -> None:
         '  python "$REPO_ROOT/scripts/aml.py" check-push --repo "$REPO_ROOT" --remote-name "${1:-}" --remote-url "${2:-}"\n'
         "fi\n"
     )
-    hook_file.write_text(hook_content, encoding="utf-8", newline="\n")
+    hook_file.write_bytes(hook_content.encode("utf-8"))
     try:
         hook_file.chmod(0o755)
     except OSError:
@@ -294,6 +333,10 @@ def install_git_pre_push(repo: Path, script_self: Path) -> None:
 def cmd_init(args: argparse.Namespace) -> int:
     root = kit_root()
     target = Path(args.target).resolve()
+    previous = target / "aml.json"
+    if previous.exists() and args.local_only and not local_only(load_config(target)):
+        raise ValueError("existing sync_policy unchanged, edit aml.json explicitly")
+    fresh = not previous.exists()
     target.mkdir(parents=True, exist_ok=True)
     mode = args.mode
 
@@ -315,7 +358,12 @@ def cmd_init(args: argparse.Namespace) -> int:
         cfg["private_instance"] = bool(args.private)
 
     cfg_path = target / "aml.json"
-    if not cfg_path.exists():
+    if fresh and args.local_only:
+        if cfg_path.exists():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["sync_policy"] = {"mode": "local_only"}
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    elif not cfg_path.exists():
         cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         copied += 1
 
@@ -362,11 +410,13 @@ def build_start_manifest(
     cwd: Path | None = None,
     do_pull: bool = False,
 ) -> str:
+    if is_gitcrypt_locked(repo):
+        return "[aml] Memory repository is git-crypt LOCKED. Unlock before use."
     cfg = load_config(repo)
     mode = cfg["mode"]
     warnings: list[str] = []
 
-    if do_pull and (repo / ".git").exists():
+    if do_pull and not local_only(cfg) and (repo / ".git").exists() and not is_gitcrypt_locked(repo):
         rc_b, curr_b = git_cmd(repo, "symbolic-ref", "-q", "--short", "HEAD")
         rc_o, orig_b = git_cmd(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
         def_b = orig_b.replace("origin/", "") if rc_o == 0 else ""
@@ -379,12 +429,6 @@ def build_start_manifest(
             if rc_p != 0:
                 git_cmd(repo, "rebase", "--abort")
                 warnings.append(f"[!] Auto-pull failed in {repo}; using local state.")
-
-    if is_gitcrypt_locked(repo):
-        return (
-            f"[aml] Memory repository at {repo} is git-crypt LOCKED. "
-            "Unlock with `git crypt unlock` before reading or writing memory."
-        )
 
     read_now: list[Path] = []
     read_on_demand: list[str] = []
@@ -442,6 +486,8 @@ def build_start_manifest(
         "Priority: 1) Safety/secret/overload guardrails > 2) Host env > 3) Tenant site rules > "
         "4) Per-asset SN baselines > 5) General theory/SOPs/skills."
     )
+    if local_only(cfg):
+        lines.append("Local only. Never pull, push or publish this repository.")
     lines.append(write_rule)
     return "\n".join(lines)
 
@@ -501,16 +547,53 @@ def cmd_hook_start(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def publish_note(path: Path, body: str) -> None:
+    """Prepare all bytes first. Never replace a concurrently published record."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="wb") as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(body.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            stream.close()
+            tmp.unlink()
+            raise
+    try:
+        if os.name == "nt":
+            os.rename(tmp, path)  # Windows rejects an existing destination.
+        else:
+            os.link(tmp, path)  # Fail closed on filesystems without hard links.
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def cmd_capture(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     cfg = load_config(repo)
     mode = cfg["mode"]
     host = args.host or default_host()
     agent = args.agent or "agent"
+    if not repo.is_dir() or is_gitcrypt_locked(repo):
+        raise ValueError("missing or locked repository")
+    for label in (host, agent, args.product, args.tenant):
+        if label is not None:
+            check_label(label)
+    for field in (args.title, args.version or "unspecified"):
+        if not field.strip() or field.splitlines() != [field] or "\0" in field:
+            raise ValueError("expected a nonempty single line")
+    note = sys.stdin.read() if args.body_stdin else args.body
+    if note is not None:
+        note = note.strip()
+        if not note or "\0" in note:
+            raise ValueError("empty or binary body")
+    elif cfg.get("capture_policy", {}).get("require_body"):
+        raise ValueError("provide --body or --body-stdin")
     now = dt.datetime.now()
-    ts = now.strftime("%Y%m%d-%H%M%S")
+    ts = now.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex
     date_iso = now.strftime("%Y-%m-%d")
-    slug = sanitize_slug(args.slug or args.title)
+    slug = sanitize_slug(args.slug or args.title)[:60]
 
     if mode == "hub" and args.kind != "inbox":
         if not args.product:
@@ -525,7 +608,6 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
     if args.kind == "inbox":
         out_dir = repo / "inbox" if mode == "hub" else repo / "transcripts"
-        out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / f"{ts}-{host}-{agent}-{slug}.md"
         body = (
             f"---\n"
@@ -543,7 +625,6 @@ def cmd_capture(args: argparse.Namespace) -> int:
         )
     elif args.kind == "transcript":
         out_dir = (base / "tenants" / args.tenant / "transcripts") if args.tenant else (base / "transcripts")
-        out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / f"{ts}-{host}-{slug}.md"
         body = (
             f"---\n"
@@ -565,7 +646,6 @@ def cmd_capture(args: argparse.Namespace) -> int:
         )
     else:  # anomaly
         out_dir = base / "4_anomalies" / "open"
-        out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / f"anom-{ts}-{slug}.md"
         scope = f"tenant:{args.tenant}" if args.tenant else "global"
         body = (
@@ -585,7 +665,23 @@ def cmd_capture(args: argparse.Namespace) -> int:
             f"## 3. Ruled-Out Factors & Falsifiable Next Check\n"
         )
 
-    out_path.write_text(body, encoding="utf-8")
+    if len(out_path.name.encode()) > 255 or not safe_local(repo, out_path):
+        raise ValueError("unsafe capture path")
+    header, template = body.rsplit("\n---\n", 1)
+    if args.kind != "inbox":
+        header += f"\nhost: {host}\nagent: {agent}"
+    if args.tenant and args.kind != "anomaly":
+        header += f"\nscope: tenant:{args.tenant}"
+    header += "\ncapture_format: aml-v1"
+    if note is None:
+        header += "\ndraft: true"
+        content = template
+    else:
+        content = f"\n# {args.title}\n\n{note}\n"
+    body = header + "\n---\n" + content
+    if any(rx.search(body) for _, rx in SECRET_PATTERNS):
+        raise ValueError("sensitive capture refused")
+    publish_note(out_path, body)
     print(out_path.as_posix())
     return 0
 
@@ -627,30 +723,78 @@ def scan_secrets_in_files(files: list[Path], base: Path) -> list[str]:
     return issues
 
 
+@contextlib.contextmanager
+def writer_lock(repo: Path):
+    """One AML writer per working tree. Closing the handle releases the OS lock."""
+    rc, location = git_cmd(repo, "rev-parse", "--absolute-git-dir")
+    if rc:
+        raise ValueError("cannot locate Git metadata")
+    with (Path(location) / "aml-writer.lock").open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def commit_new_notes(repo: Path, cfg: dict[str, Any], host: str, agent: str) -> tuple[int, str]:
+    roots = set(safe_append_globs(repo, cfg))
+    if not roots:
+        return 0, "no capture directories"
+
+    def new_paths(*args: str) -> set[str]:
+        result = subprocess.run(["git", "--literal-pathspecs", *args, "-z", "--", *sorted(roots)],
+                                cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if result.returncode:
+            raise ValueError("cannot list new captures")
+        return {s.decode("utf-8") for s in result.stdout.split(b"\0") if s}
+
+    untracked = new_paths("ls-files", "--others", "--exclude-standard")
+    staged = new_paths("diff", "--cached", "--no-renames", "--diff-filter=A", "--name-only")
+    selected = []
+    for name in sorted(untracked | staged):
+        path = repo / name
+        if (Path(name).parent.as_posix() not in roots or not safe_local(repo, path)
+                or not path.is_file() or path.suffix != ".md" or path.name.endswith(".local.md")
+                or not re.fullmatch(r"(?:anom-)?\d{8}-\d{6}-[0-9a-f]{32}-[\w.-]+\.md", path.name)):
+            continue
+        text = path.read_text(encoding="utf-8")
+        meta = parse_frontmatter(text)
+        if (meta.get("capture_format") != "aml-v1" or meta.get("draft")
+                or (meta.get("host"), meta.get("agent")) != (host, agent)):
+            continue
+        if (not meta.get("id") or not text.partition("\n---\n")[2].strip()
+                or any(pattern.search(text) for _, pattern in SECRET_PATTERNS)):
+            return 1, "invalid capture, no changes staged"
+        if name in staged and git_cmd(repo, "diff", "--quiet", "--", name)[0]:
+            return 1, "capture has both staged and unstaged edits"
+        selected.append(name)
+    if not selected:
+        return 0, "no new captures"
+    if git_cmd(repo, "add", "--", *selected)[0]:
+        return 1, "could not stage new captures"
+    if git_cmd(repo, "commit", "--only", "-m", f"memory(capture): {host}/{agent}", "--", *selected)[0]:
+        return 1, "commit failed, captures retained for retry"
+    return 0, f"committed {len(selected)} capture(s)"
+
+
 def run_sync(repo: Path, host: str, agent: str, push: bool = True) -> tuple[int, str]:
     if not (repo / ".git").exists() or is_gitcrypt_locked(repo):
         return 0, "skipped (not a git repo or git-crypt locked)"
+    check_label(host)
+    check_label(agent)
+    with writer_lock(repo):
+        cfg = load_config(repo)
+        rc, status = commit_new_notes(repo, cfg, host, agent)
+        if rc or not push or local_only(cfg):
+            return rc, status
+        return sync_upstream(repo)
 
-    cfg = load_config(repo)
-    rels = safe_append_globs(repo, cfg)
-    for rel in rels:
-        git_cmd(repo, "add", "--", rel)
 
-    rc_diff, staged_names = git_cmd(repo, "diff", "--cached", "--name-only")
-    if rc_diff == 0 and staged_names.strip():
-        staged_paths = [repo / line.strip() for line in staged_names.splitlines() if line.strip()]
-        secret_hits = scan_secrets_in_files(staged_paths, repo)
-        if secret_hits:
-            git_cmd(repo, "reset", "-q")
-            return 1, "secret scan blocked commit:\n" + "\n".join(secret_hits)
-        msg = f"memory(capture): {host}/{agent}"
-        rc_c, out_c = git_cmd(repo, "commit", "-m", msg, "--", *rels)
-        if rc_c != 0:
-            return 1, f"commit failed: {out_c}"
-
-    if not push:
-        return 0, "committed locally"
-
+def sync_upstream(repo: Path) -> tuple[int, str]:
     rc_u, _ = git_cmd(repo, "rev-parse", "-q", "--verify", "@{u}")
     rc_a, ahead = git_cmd(repo, "rev-list", "--count", "@{u}..HEAD")
     if rc_u != 0 or rc_a != 0 or not ahead.strip().isdigit() or int(ahead.strip()) == 0:
@@ -671,7 +815,7 @@ def run_sync(repo: Path, host: str, agent: str, push: bool = True) -> tuple[int,
 def cmd_sync(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     host = args.host or default_host()
-    agent = args.agent or "cli"
+    agent = args.agent or "agent"
     rc, status = run_sync(repo, host, agent, push=not args.no_push)
     if rc != 0:
         sys.stderr.write(f"[aml] sync error: {status}\n")
@@ -692,7 +836,7 @@ def cmd_hook_stop(args: argparse.Namespace) -> int:
     if rc != 0:
         sys.stderr.write(f"[aml] stop-hook warning: {status}\n")
     print("{}")
-    return 0
+    return rc
 
 
 # ---------------------------------------------------------------------------
@@ -1211,6 +1355,9 @@ def cmd_check(args: argparse.Namespace) -> int:
 def cmd_check_push(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     cfg = load_config(repo)
+    if local_only(cfg) or is_gitcrypt_locked(repo):
+        print("[aml] push disabled by local policy or locked repository", file=sys.stderr)
+        return 1
     remote_url = args.remote_url or ""
     if not remote_url and args.remote_name:
         rc, out = git_cmd(repo, "remote", "get-url", args.remote_name)
@@ -1610,6 +1757,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--mode", choices=["standalone", "hub"], default="standalone")
     p_init.add_argument("--products", help="Comma-separated initial product slugs (hub mode)")
     p_init.add_argument("--private", action="store_true", help="Mark instance private to block public remote pushes")
+    p_init.add_argument("--local-only", action="store_true", help="Disable remote sync for a new instance")
     p_init.set_defaults(func=cmd_init)
 
     p_inst = sub.add_parser("install", help="Install startup instructions and hooks for an AI agent tool")
@@ -1651,6 +1799,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--slug", help="Optional ASCII filename slug")
     p_cap.add_argument("--host")
     p_cap.add_argument("--agent")
+    source = p_cap.add_mutually_exclusive_group()
+    source.add_argument("--body")
+    source.add_argument("--body-stdin", action="store_true")
     p_cap.set_defaults(func=cmd_capture)
 
     p_sync = sub.add_parser("sync", help="Commit and push safe append-only capture directories")
@@ -1705,7 +1856,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (ValueError, OSError, re.error) as exc:
+        print(f"[aml] {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

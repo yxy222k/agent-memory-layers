@@ -10,8 +10,8 @@
 
 `agent-memory-layers` 从写入协议上根除了冲突源：
 1. **固化层在线只读**：`0_control/`、`MEMORY.md`、`1_theory/`、`2_calibration/`、`3_skills/` 与 `4_anomalies/resolved/` 在日常任务会话中不直接覆写。
-2. **捕获层唯一文件追加**：在线会话通过 `aml capture` 生成 `<YYYYMMDD-HHMMSS>-<host>-<agent>-<slug>.md` 独立文件，仅落入 `inbox/`、`transcripts/` 或 `4_anomalies/open/`。
-3. **受限自动提交（`aml sync`）**：回合结束钩子（`Stop`）只暂存上述安全追加目录，自动执行机密扫描后提交推送，带随机退避与安全 `pull --rebase --autostash` 恢复；跨层合并统一留给离线 Dreaming 在隔离工作树中完成。
+2. **捕获层唯一文件追加**：在线会话通过 `aml capture` 生成 `<YYYYMMDD-HHMMSS>-<uuid>-<host>-<agent>-<slug>.md` 独立文件，仅落入 `inbox/`、`transcripts/` 或 `4_anomalies/open/`。
+3. **受限自动提交（`aml sync`）**：回合结束钩子（`Stop`）只暂存当前身份的新捕获文件，自动执行机密扫描后提交推送，带随机退避与安全 `pull --rebase --autostash` 恢复；跨层合并统一留给离线 Dreaming 在隔离工作树中完成。
 
 ---
 
@@ -86,3 +86,11 @@ Windows 终端也可直接调用纯 ASCII + CRLF 封装脚本 `scripts\aml.cmd i
 
 1. **`pre-push` 防泄密守卫**：`aml init` 与 `aml install` 会自动配置 `core.hooksPath = scripts/git-hooks`。当 `aml.json` 中 `"private_instance": true` 时，向 `blocked_public_remotes` 列表中的公开仓库推送会被立即阻断；同时每次推送前自动扫描疑似私钥、API Token 与内嵌口令 URL。
 2. **可选端到端静态加密（`git-crypt`）**：若私有托管平台本身不可完全信任，可在仓库启用 `git-crypt` 加密 Markdown 正文。`aml start` 与 `aml sync` 内置了 `\x00GITCRYPT` 锁状态检测——一旦发现未解锁，立即中止自动提交，防止将明文误写入加密分支。注意文件名与 Git Commit Message 仍对托管端可见，应保持脱敏。
+
+## Capture and sync policies
+
+Existing repositories without a sync policy keep Git synchronization. To disable remote operations by AML, use `init --local-only` on a new instance or set `"sync_policy": {"mode": "local_only"}` in the instance configuration. This also suppresses startup pulls, including explicit `start --pull`. The installed pre-push hook rejects pushes in that mode. A local hook cannot control other Git clients that skip hooks. Update the installed script and hooks together when upgrading an existing instance. Keep the private-instance remote blocklist enabled independently.
+
+Use `capture --body "Observation"` or `capture --body-stdin` for a complete note. A title alone creates a template marked `draft: true`. Fill it in and remove the draft flag before automatic submission. Set `"capture_policy": {"require_body": true}` to reject templates. Explicitly empty bodies fail. POSIX publication requires hard links in the destination directory. An unsupported filesystem fails without overwriting a note.
+
+The Stop hook and sync select new AML entries for their own host and agent. Pass the same identity to capture and sync. Old or hand-authored files without an unambiguous capture identity remain available for manual Git review. Existing edits and deletions are never part of an automatic capture commit. Git synchronization still publishes the branch history, including earlier local commits. Use local-only mode if publication is prohibited.

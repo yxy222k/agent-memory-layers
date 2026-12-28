@@ -6,6 +6,8 @@
     "github.com/yxy222k/agent-memory-layers",
     "github.com:yxy222k/agent-memory-layers"
   ],
+  "sync_policy": {"mode": "git_sync"},
+  "capture_policy": {"require_body": false},
   "budgets": {
     "control_max_kb": 4,
     "memory_max_lines": 200,
