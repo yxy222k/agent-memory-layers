@@ -1,0 +1,8 @@
+{
+  "mode": "hub",
+  "sync_policy": {"mode": "local_only"},
+  "techniques": {"enabled": true},
+  "knowledge_sources": {
+    "engineering": {"type": "local_markdown", "read_only": true}
+  }
+}

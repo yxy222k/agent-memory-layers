@@ -37,3 +37,10 @@ Keep numerical values together with units, conditions and the action outside tho
 ## Knowledge References
 
 Link only to other public Markdown pages in this topic and identify the evidence used.
+
+## Evidence checklist
+
+- Define variables, values, units, sign conventions, amplitude vs power and normalization reference.
+- State assumptions. Label measurements, simulations, derivations and predictions separately.
+- Record what changed, what stayed fixed, competing explanations and refuted approaches.
+- Cite the principle and case. Say exactly what the test excludes. One observation alone cannot establish a unique cause.

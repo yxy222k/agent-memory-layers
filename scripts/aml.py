@@ -14,6 +14,7 @@ Subcommands:
   capture      Create a collision-free append-only note (inbox / transcript / anomaly)
   sync         Auto-commit and push safe append-only paths with backoff retry
   search       Tenant- and product-isolated keyword/regex search (rg with Python fallback)
+  knowledge    Read or check explicitly mapped local Markdown references
   dream        Manage dual-gate offline consolidation worktree, triage & citation stats
   check        Zero-token mechanical validator for budgets, schemas, links, stale & secrets
   check-push   Git pre-push guard against leaking private instances to public remotes
@@ -127,6 +128,12 @@ def load_config(repo: Path) -> dict[str, Any]:
     if (not isinstance(capture, dict) or set(capture) - {"require_body", "work_only"}
             or any(type(flag) is not bool for flag in capture.values())):
         raise ValueError("invalid capture_policy")
+    sources = cfg.get("knowledge_sources", {})
+    if (not isinstance(sources, dict) or any(
+            not re.fullmatch(r"[a-z][a-z0-9-]*", key) or not isinstance(spec, dict)
+            or set(spec) != {"type", "read_only"} or spec["type"] != "local_markdown"
+            or spec["read_only"] is not True for key, spec in sources.items())):
+        raise ValueError("knowledge_sources requires logical read-only Markdown declarations")
     techniques = cfg.get("techniques", {"enabled": False})
     if (not isinstance(techniques, dict) or set(techniques) != {"enabled"}
             or type(techniques["enabled"]) is not bool):
@@ -1423,6 +1430,163 @@ def read_technique(repo, path, cfg):
     return text
 
 
+# Knowledge URIs are logical. Only an explicit knowledge command opens a source.
+def knowledge_uri(uri, cfg):
+    match = re.fullmatch(r"knowledge://([a-z][a-z0-9-]*)/([^#]+)(?:#([\w-]+))?", uri)
+    if not match:
+        raise ValueError("invalid knowledge URI")
+    source, path, anchor = match.groups()
+    if source not in cfg.get("knowledge_sources", {}):
+        raise ValueError("undeclared knowledge source")
+    parts = path.split("/")
+    if (not path.endswith(".md") or path.casefold().endswith(".local.md")
+            or parts[-1].casefold() in INSTRUCTION_PAGES
+            or any(not re.fullmatch(r"[\w-][\w.-]*", part) or part.endswith(".")
+                   or part.casefold() in {"tenants", "hosts"} for part in parts)):
+        raise ValueError("expected a public relative Markdown path")
+    return source, parts, anchor
+
+
+def source_mapping(repo, mapping):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate source mapping")
+            result[key] = value
+        return result
+
+    path = Path(mapping) if mapping else aml_home() / "knowledge-sources.json"
+    if (path.name not in {"knowledge-sources.json", "knowledge-sources.example.json"}
+            or path.is_symlink() or not path.is_file() or path.resolve().is_relative_to(repo)):
+        raise ValueError("provide a trusted knowledge-sources.json outside the instance")
+    sources = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    if not isinstance(sources, dict):
+        raise ValueError("invalid knowledge source map")
+    roots = {}
+    for name, location in sources.items():
+        if (not isinstance(location, str) or not location or "://" in location
+                or location.startswith(("//", "\\\\"))):
+            raise ValueError("expected a local source directory")
+        directory = path.resolve().parent / Path(location).expanduser()
+        if directory.is_symlink():
+            raise ValueError("refusing linked source root")
+        root = directory.resolve()
+        if root.is_relative_to(repo) or repo.is_relative_to(root):
+            raise ValueError("source and memory directories must not overlap")
+        roots[name] = root
+    return roots
+
+
+def section_lines(text, anchor):
+    lines = text.splitlines()
+    if anchor is None:
+        return 1, len(lines)
+    headings = []
+    fence = None
+    for i, line in enumerate(lines):
+        if fence:
+            if re.fullmatch(r" {0,3}" + fence[0] + "{%d,}\\s*" % len(fence), line):
+                fence = None
+            continue
+        opening = re.match(r" {0,3}(`{3,}|~{3,})", line)
+        if opening:
+            fence = opening[1]
+            continue
+        heading = re.match(r" {0,3}(#{1,6})[ \t]+(.+)", line)
+        if heading:
+            slug = re.sub(r"[^\w]+", "-", heading[2].casefold()).strip("-")
+            headings.append((i, len(heading[1]), slug))
+    matches = [(i, level) for i, level, slug in headings if slug == anchor.casefold()]
+    if len(matches) != 1:
+        raise ValueError("missing or ambiguous Markdown heading")
+    start, depth = matches[0]
+    end = next((i for i, level, _ in headings if i > start and level <= depth), len(lines))
+    return start + 1, end
+
+
+def knowledge_record(uri, cfg, roots):
+    source, parts, anchor = knowledge_uri(uri, cfg)
+    root = roots.get(source)
+    if not root or not root.is_dir():
+        raise ValueError("knowledge source unavailable")
+    path = root
+    for part in parts:
+        if not path.is_dir():
+            raise ValueError("missing knowledge directory")
+        matches = [p for p in path.iterdir() if p.name.casefold() == part.casefold()]
+        if len(matches) != 1 or matches[0].name != part or not safe_local(root, matches[0]):
+            raise ValueError("missing, linked or ambiguous knowledge target")
+        path = matches[0]
+    if not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError("expected a single regular knowledge file")
+    with path.open("rb") as stream:
+        raw = stream.read(4 * 1024 * 1024 + 1)
+    if len(raw) > 4 * 1024 * 1024 or b"\0" in raw:
+        raise ValueError("binary or oversized knowledge target")
+    text = raw.decode("utf-8-sig")
+    meta = parse_frontmatter(text)
+    if (not text.strip() or not visible(meta, cfg) or (text.startswith("---") and not meta)
+            or meta.get("personal") or meta.get("kind") in ("personal", "preference")
+            or any(meta.get(k) for k in ("product", "product_hint", "product_id"))
+            or any(rx.search(text) for _, rx in SECRET_PATTERNS)):
+        raise ValueError("restricted or sensitive knowledge target")
+    first, last = section_lines(text, anchor)
+    return dict(uri=uri, first_line=first, last_line=last,
+                text="\n".join(text.splitlines()[first - 1:last]))
+
+
+def knowledge_links(text):
+    for link in MD_LINK_RE.findall(text):
+        value = link.strip("<>")
+        if value.casefold().startswith("knowledge:"):
+            yield value
+
+
+def cmd_knowledge(args):
+    repo = Path(args.repo).resolve()
+    cfg = load_config(repo)
+    if not cfg.get("knowledge_sources") or is_gitcrypt_locked(repo):
+        raise ValueError("no available knowledge sources")
+    if (args.action == "read") != bool(args.uri):
+        raise ValueError("only knowledge read takes a URI")
+    try:
+        roots = source_mapping(repo, args.sources)
+        if args.action == "read":
+            record = knowledge_record(args.uri, cfg, roots)
+            if args.json:
+                print(json.dumps(record, ensure_ascii=False))
+            else:
+                print(f"{args.uri} L{record['first_line']}-L{record['last_line']}")
+                print(record["text"])
+            return 0
+        issues = run_check(repo)
+        targets = set()
+        for path, text in searchable(repo, cfg, None, None):
+            if path.suffix == ".md":
+                targets.update(knowledge_links(text))
+        for uri in sorted(targets):
+            try:
+                knowledge_record(uri, cfg, roots)
+            except (OSError, ValueError, RuntimeError):
+                try:
+                    knowledge_uri(uri, cfg)
+                except ValueError:
+                    issues.append("invalid knowledge reference")
+                else:
+                    issues.append(f"unresolved knowledge link: {uri}")
+        result = dict(targets=len(targets), issues=issues)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(f"Knowledge targets: {len(targets)}, issues: {len(issues)}")
+            for issue in issues:
+                print(issue)
+        return int(bool(issues))
+    except (OSError, UnicodeError, RuntimeError) as exc:
+        raise ValueError("cannot read trusted local Markdown or mapping") from exc
+
+
 def technique_catalog(repo, cfg, topic=None, *, indexes_only=False):
     """Return public pages and validation issues, without opening other topics on scoped lookup."""
     catalog, issues = {}, []
@@ -1454,6 +1618,13 @@ def technique_catalog(repo, cfg, topic=None, *, indexes_only=False):
         broken = False
         for name, text in pages.items():
             for link in MD_LINK_RE.findall(text):
+                if link.strip("<>").casefold().startswith("knowledge:"):
+                    try:
+                        knowledge_uri(link.strip("<>"), cfg)
+                    except ValueError:
+                        issues.append(f"techniques/{folder.name}/{name}: invalid knowledge reference")
+                        broken = True
+                    continue
                 target = unquote(link.strip("<>").split("#", 1)[0])
                 if target and target.removeprefix("./") not in pages:
                     issues.append(f"techniques/{folder.name}/{name}: broken or out-of-topic link")
@@ -1736,6 +1907,14 @@ def run_check(repo: Path, product_filter: str | None = None) -> list[str]:
     ]
     problems.extend(Inbox(repo, cfg).errors)
     problems.extend(technique_catalog(repo, cfg)[1])
+    if cfg.get("knowledge_sources"):
+        for path, text in searchable(repo, cfg, None, None):
+            if path.suffix == ".md" and path.relative_to(repo).parts[0] != "techniques":
+                for uri in knowledge_links(text):
+                    try:
+                        knowledge_uri(uri, cfg)
+                    except ValueError:
+                        problems.append(f"{path.relative_to(repo)}: invalid knowledge reference")
     problems.extend(scan_secrets_in_files(all_md, repo))
 
     all_stale: set[str] = set()
@@ -2498,6 +2677,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--technique", help="Search one public hub topic, without product or tenant")
     p_search.add_argument("query", help="Keyword or regular expression")
     p_search.set_defaults(func=cmd_search)
+
+    knowledge = sub.add_parser("knowledge", help="Explicit read-only Markdown evidence lookup")
+    knowledge.add_argument("action", choices=["read", "check"])
+    knowledge.add_argument("uri", nargs="?")
+    knowledge.add_argument("--repo", default=".")
+    knowledge.add_argument("--sources", help="Trusted external knowledge-sources.json")
+    knowledge.add_argument("--json", action="store_true")
+    knowledge.set_defaults(func=cmd_knowledge)
 
     p_dream = sub.add_parser("dream", help="Dual-gate offline consolidation worktree manager")
     p_dream.add_argument("action", choices=["triage", "start", "diff", "clean", "stats", "review", "merge"])

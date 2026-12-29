@@ -45,6 +45,6 @@ python3 scripts/aml.py init demo-mixed --mode hub --local-only --products axis -
 ## 页面检查和写入边界
 
 - 每个主题必须有 `MEMORY.md`，沿用记忆索引行数及容量预算。方法文件名以英文字母或数字开头，后续可用字母、数字、连字符和下划线，以 `.md` 结尾。目录内只放直属公开页。隐藏文件、嵌套目录、链接文件、私有配置、客户端指令及非公开记录会触发检查。无效页面不参与技术检索。
-- 用标准行内 Markdown 链接指向同主题的现有公开文件，例如 [采样方法](../examples/technique-hub/techniques/signal-processing/sampling.md)中的相对链接。按文件检查，不解析标题锚点或引用式链接。断链、跨目录和外部行内链接阻止该主题被检索。检索不会跟随链接读取其他目录。
+- 用标准行内 Markdown 链接指向同主题的现有公开文件，例如 [采样方法](../examples/technique-hub/techniques/signal-processing/sampling.md)中的相对链接。按文件检查，不解析标题锚点或引用式链接。可另行声明[只读知识源](knowledge-sources.md)，用 `knowledge://` 引用原理与案例。断链、跨目录和其他外部行内链接阻止该主题被检索。检索不会跟随链接读取其他目录。
 - `check` 检查启用的全部主题。预推送检查也拒绝无效的技术路线。客户端正文与元数据仍需人工脱敏，自动检查不能判断所有语义。
 - 日常捕获不写入技术目录，Stop 不负责合入。明确开启本地授权维护后，直属页可走[显式审阅流程](dreaming.md)，仍需完整的基线、补丁 SHA256、候选树和用户确认。负责人保护清单始终生效。多机模式保留人工整理流程。
