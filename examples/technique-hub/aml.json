@@ -1,0 +1,5 @@
+{
+  "mode": "hub",
+  "sync_policy": {"mode": "local_only"},
+  "techniques": {"enabled": true}
+}

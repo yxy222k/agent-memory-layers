@@ -127,6 +127,10 @@ def load_config(repo: Path) -> dict[str, Any]:
     if (not isinstance(capture, dict) or set(capture) - {"require_body", "work_only"}
             or any(type(flag) is not bool for flag in capture.values())):
         raise ValueError("invalid capture_policy")
+    techniques = cfg.get("techniques", {"enabled": False})
+    if (not isinstance(techniques, dict) or set(techniques) != {"enabled"}
+            or type(techniques["enabled"]) is not bool):
+        raise ValueError("invalid techniques configuration")
     archived_products = cfg.get("archived_inbox_products", [])
     if not isinstance(archived_products, list) or any(not isinstance(v, str) for v in archived_products):
         raise ValueError("invalid archived_inbox_products")
@@ -368,6 +372,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     if previous.exists() and args.local_only and not local_only(load_config(target)):
         raise ValueError("existing sync_policy unchanged, edit aml.json explicitly")
     fresh = not previous.exists()
+    topics = [] if args.techniques is None else [s.strip() for s in args.techniques.split(",")]
+    if topics:
+        if (args.mode != "hub" or not fresh or previous.is_symlink()
+                or (target.exists() and any(p.name != ".git" for p in target.iterdir()))
+                or not all(TOPIC_RE.fullmatch(t) for t in topics) or len(set(topics)) != len(topics)):
+            raise ValueError("--techniques requires an empty new hub and unique lowercase topic slugs")
+        if not all(safe_local(root, root / "templates/technique" / page)
+                   and (root / "templates/technique" / page).is_file() for page in ("MEMORY.md", "method.md")):
+            raise ValueError("missing technique templates")
     target.mkdir(parents=True, exist_ok=True)
     mode = args.mode
 
@@ -381,7 +394,13 @@ def cmd_init(args: argparse.Namespace) -> int:
     else:
         copied += copy_tree_no_clobber(root / "templates" / "hub", target)
         copied += copy_tree_no_clobber(root / "templates" / "dreaming", target / "dreaming")
-        slugs = [sanitize_slug(s) for s in (args.products or "example-system").split(",") if s.strip()]
+        products = args.products or ("" if topics else "example-system")
+        slugs = [sanitize_slug(s) for s in products.split(",") if s.strip()]
+        for topic in topics:
+            for page in ("MEMORY.md", "method.md"):
+                content = (root / "templates/technique" / page).read_text(encoding="utf-8")
+                publish_note(target / "techniques" / topic / page, content.replace("{{topic}}", topic))
+                copied += 1
         for slug in slugs:
             copied += copy_tree_no_clobber(root / "templates" / "product", target / "products" / slug)
         cfg = json.loads(json.dumps(DEFAULT_CONFIG))
@@ -389,10 +408,16 @@ def cmd_init(args: argparse.Namespace) -> int:
         cfg["private_instance"] = bool(args.private)
 
     cfg_path = target / "aml.json"
-    if fresh and args.local_only:
+    if fresh and (args.local_only or topics):
         if cfg_path.exists():
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        cfg["sync_policy"] = {"mode": "local_only"}
+        if args.local_only:
+            cfg["sync_policy"] = {"mode": "local_only"}
+        if topics:
+            cfg["techniques"] = {"enabled": True}
+            cfg["workspace_routes"] = {}
+            index = target / "0_control" / "INDEX.md"
+            index.write_text("# Hub navigation\n\nSee READ-ON-DEMAND for the current routes.\n", encoding="utf-8")
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     elif not cfg_path.exists():
         cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -487,6 +512,18 @@ def build_start_manifest(
             prods = [name for name, _ in product_roots(repo, cfg)]
             if prods:
                 read_on_demand.append(f"{(repo / 'products').as_posix()}/<product>/MEMORY.md (available: {', '.join(prods)})")
+        indexes, _ = technique_catalog(repo, cfg, indexes_only=True)
+        for topic, pages in indexes.items():
+            entry = repo / "techniques" / topic / "MEMORY.md"
+            # Only short, literal method names from the public index, never free-form link labels.
+            hints = []
+            for name in MD_LINK_RE.findall(pages[entry]):
+                method = entry.parent / name
+                if (technique_page(topic, name) and name != "MEMORY.md" and len(name) <= 48
+                        and public_path(repo, method) and method.stat().st_nlink == 1 and name not in hints):
+                    hints.append(name)
+            suffix = f", methods: {', '.join(hints[:6])}" if hints else ""
+            read_on_demand.append(f"{entry.as_posix()} (search --technique {topic}, read-only online{suffix})")
         if (repo / "0_control" / "shared_skills").is_dir():
             read_on_demand.append(f"{(repo / '0_control' / 'shared_skills').as_posix()}/ (cross-product skills)")
         write_rule = (
@@ -928,6 +965,9 @@ def render_bootstrap_block(repo: Path, host: str, agent_id: str, py_cmd: list[st
     policy = "- Local only. Do not pull, push or publish this instance.\n" if local_only(cfg) else ""
     if cfg.get("capture_policy", {}).get("work_only"):
         policy += "- Capture work findings only. Exclude personal preferences and raw conversations.\n"
+    if techniques_enabled(cfg):
+        policy += ("- Use `search --technique <topic>` for public methods on demand, separately from "
+                   "product and tenant search. Never capture or edit inside `techniques/` online.\n")
     aml_script = (repo / "scripts" / "aml.py").as_posix()
     if not (repo / "scripts" / "aml.py").exists():
         aml_script = Path(__file__).resolve().as_posix()
@@ -1348,7 +1388,91 @@ class Inbox:
         return f"\naction: {action}\ntarget: {key}"
 
 
-def allowed_search_paths(repo, cfg, product, tenant):
+# Techniques are public, on-demand hub navigation. Never recurse into a topic.
+TOPIC_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+INSTRUCTION_PAGES = {"rules.md", "agents.md", "claude.md", "gemini.md", "skill.md",
+                     "copilot-instructions.md", "instructions.md", "agents-override.md",
+                     "kimi.md", "antigravity.md", "agent.md", "config.md", "credentials.md"}
+
+
+def techniques_enabled(cfg):
+    return cfg["mode"] == "hub" and cfg.get("techniques", {}).get("enabled") is True
+
+
+def technique_page(topic, name):
+    return (bool(TOPIC_RE.fullmatch(topic)) and name.casefold() not in INSTRUCTION_PAGES
+            and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*[.]md", name)))
+
+
+def read_technique(repo, path, cfg):
+    if (not technique_page(path.parent.name, path.name) or not public_path(repo, path)
+            or path.stat().st_nlink != 1 or (os.name != "nt" and path.stat().st_mode & 0o111)):
+        raise ValueError("expected a direct regular Markdown page")
+    text = path.read_text(encoding="utf-8-sig")
+    meta = parse_frontmatter(text)
+    if (not text.strip() or "\0" in text or any(rx.search(text) for _, rx in SECRET_PATTERNS)
+            or not visible(meta, cfg) or meta.get("personal") or meta.get("kind") in ("personal", "preference")
+            or any(meta.get(k) for k in ("product", "product_hint", "product_id", "tenant", "tenant_id", "tenant_hint"))
+            or (text.startswith("---") and not meta)):
+        raise ValueError("empty, sensitive or non-public technique page")
+    if path.name == "MEMORY.md":
+        limits = cfg.get("budgets") or {}
+        if (len(text.splitlines()) > int(limits.get("memory_max_lines", 200))
+                or path.stat().st_size > int(limits.get("memory_max_kb", 25)) * 1024):
+            raise ValueError("technique index exceeds memory budget")
+    return text
+
+
+def technique_catalog(repo, cfg, topic=None, *, indexes_only=False):
+    """Return public pages and validation issues, without opening other topics on scoped lookup."""
+    catalog, issues = {}, []
+    if not techniques_enabled(cfg):
+        return catalog, issues
+    root = repo / "techniques"
+    if not safe_local(repo, root) or not root.is_dir():
+        return catalog, ["techniques: expected a safe directory"]
+    for folder in sorted(root.iterdir()):
+        if topic is not None and folder.name != topic:
+            continue
+        if not TOPIC_RE.fullmatch(folder.name) or not safe_local(repo, folder) or not folder.is_dir():
+            issues.append("techniques: unexpected entry or unsafe topic directory")
+            continue
+        pages = {}
+        for path in sorted(folder.iterdir()):
+            if indexes_only and path.name != "MEMORY.md":
+                continue
+            try:
+                pages[path.name] = read_technique(repo, path, cfg)
+            except (OSError, ValueError) as exc:
+                issues.append(f"{path.relative_to(repo).as_posix()}: {exc}")
+        if "MEMORY.md" not in pages:
+            issues.append(f"techniques/{folder.name}: missing valid MEMORY.md")
+            continue
+        if indexes_only:
+            catalog[folder.name] = {folder / "MEMORY.md": pages["MEMORY.md"]}
+            continue
+        broken = False
+        for name, text in pages.items():
+            for link in MD_LINK_RE.findall(text):
+                target = unquote(link.strip("<>").split("#", 1)[0])
+                if target and target.removeprefix("./") not in pages:
+                    issues.append(f"techniques/{folder.name}/{name}: broken or out-of-topic link")
+                    broken = True
+        if not broken:
+            catalog[folder.name] = {folder / name: text for name, text in pages.items()}
+    if not catalog and topic is None and not issues:
+        issues.append("techniques: no topics found")
+    return catalog, issues
+
+
+def allowed_search_paths(repo, cfg, product, tenant, technique=None):
+    if technique is not None:
+        if product is not None or tenant is not None or not TOPIC_RE.fullmatch(technique):
+            raise ValueError("--technique requires a single topic without --product or --tenant")
+        catalog, _ = technique_catalog(repo, cfg, technique)
+        if technique not in catalog:
+            raise ValueError("unknown, disabled or unavailable technique")
+        return list(catalog[technique])
     if archived(repo, cfg, product, tenant):
         return list(Inbox(repo, cfg).entries(product))
     scope_root(repo, cfg, product, tenant)
@@ -1356,6 +1480,9 @@ def allowed_search_paths(repo, cfg, product, tenant):
     if cfg["mode"] == "hub":
         paths.append(repo / "0_control")
         paths.extend(Inbox(repo, cfg).entries(product, tenant))
+        if product is None and tenant is None:
+            for pages in technique_catalog(repo, cfg)[0].values():
+                paths.extend(pages)
     for _, root in product_roots(repo, cfg, product_filter=product):
         paths.extend(root / name for name in ("AGENTS.md", "MEMORY.md", "1_theory",
                      "2_calibration", "3_skills", "4_anomalies", "transcripts"))
@@ -1364,8 +1491,8 @@ def allowed_search_paths(repo, cfg, product, tenant):
     return [p for p in paths if safe_local(repo, p) and p.exists()]
 
 
-def searchable(repo, cfg, product, tenant):
-    for root in allowed_search_paths(repo, cfg, product, tenant):
+def searchable(repo, cfg, product, tenant, technique=None):
+    for root in allowed_search_paths(repo, cfg, product, tenant, technique):
         files = [root] if root.is_file() else sorted(root.rglob("*"))
         for path in files:
             if not public_path(repo, path) or (product and path == repo / "0_control/INDEX.md"):
@@ -1385,7 +1512,7 @@ def cmd_search(args: argparse.Namespace) -> int:
     cfg = load_config(repo)
     rg = shutil.which("rg")
     hits = False
-    files = searchable(repo, cfg, args.product, args.tenant)
+    files = searchable(repo, cfg, args.product, args.tenant, args.technique)
     if rg:
         # Apply the same file-level policy before either backend sees any input.
         batch = []
@@ -1608,6 +1735,7 @@ def run_check(repo: Path, product_filter: str | None = None) -> list[str]:
         if ".dream-worktree" not in f.parts and ".git" not in f.parts
     ]
     problems.extend(Inbox(repo, cfg).errors)
+    problems.extend(technique_catalog(repo, cfg)[1])
     problems.extend(scan_secrets_in_files(all_md, repo))
 
     all_stale: set[str] = set()
@@ -1674,6 +1802,9 @@ def cmd_check_push(args: argparse.Namespace) -> int:
                 return 1
 
     all_md = [f for f in repo.rglob("*.md") if ".git" not in f.parts and ".dream-worktree" not in f.parts]
+    if technique_catalog(repo, cfg)[1]:
+        sys.stderr.write("[aml] BLOCKED: run check to resolve technique navigation errors.\n")
+        return 1
     secret_hits = scan_secrets_in_files(all_md, repo)
     if secret_hits:
         sys.stderr.write("[aml] BLOCKED: pre-push secret scan detected potential credentials:\n")
@@ -1783,7 +1914,7 @@ def maintenance_policy(cfg):
     return policy
 
 
-def knowledge_path(name, mode, owners):
+def knowledge_path(name, mode, owners, *, techniques=False):
     parts = name.split("/")
     if (not name.endswith(".md") or name.casefold().endswith(".local.md")
             or not all(re.fullmatch(r"[\w-][\w .-]*", p) and not p.endswith((" ", ".")) for p in parts)
@@ -1793,6 +1924,8 @@ def knowledge_path(name, mode, owners):
                    for item in owners)):
         return False
     if mode == "hub":
+        if techniques and len(parts) == 3 and parts[0] == "techniques":
+            return technique_page(parts[1], parts[2])
         if name == "0_control/INDEX.md" or (parts[0] == "inbox" and len(parts) == 2):
             return True
         if len(parts) < 3 or parts[0] != "products" or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", parts[1]):
@@ -1882,7 +2015,7 @@ def prepare_maintenance(root, cfg, policy, base, patch, tmp):
         name = path.decode("utf-8")
         target = root / name
         if (status not in ("A", "D", "M") or {old, new} - {"000000", "100644"}
-                or not knowledge_path(name, cfg["mode"], policy["owner_only"])
+                or not knowledge_path(name, cfg["mode"], policy["owner_only"], techniques=techniques_enabled(cfg))
                 or not safe_local(root, target) or (status == "A" and target.exists())):
             raise ValueError("refusing protected path, alias or file type")
         if status != "D":
@@ -1967,7 +2100,9 @@ def reviewed_maintenance(root, cfg, args):
         verify_checkout(root, branch, base, base)
         maintenance_git(root, "ls-files", "--error-unmatch", "--", "aml.json")
         with tempfile.TemporaryDirectory(prefix="aml-review-") as tmp:
-            tree, changes, delta = prepare_maintenance(root, cfg, policy, base, patch, Path(tmp))
+            # System temp directories may have an alias. Resolve only our own root,
+            # never a candidate path that still needs link and containment checks.
+            tree, changes, delta = prepare_maintenance(root, cfg, policy, base, patch, Path(tmp).resolve())
         verify_checkout(root, branch, base, base)
         result = dict(base=base, sha256=digest, candidate_tree=tree, files=changes)
         if merge:
@@ -2289,6 +2424,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("target", help="Target directory path")
     p_init.add_argument("--mode", choices=["standalone", "hub"], default="standalone")
     p_init.add_argument("--products", help="Comma-separated initial product slugs (hub mode)")
+    p_init.add_argument("--techniques", help="Comma-separated topics in a new hub (no default product)")
     p_init.add_argument("--private", action="store_true", help="Mark instance private to block public remote pushes")
     p_init.add_argument("--local-only", action="store_true", help="Disable remote sync for a new instance")
     p_init.set_defaults(func=cmd_init)
@@ -2359,6 +2495,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--repo", default=".")
     p_search.add_argument("--product", help="Scope search to a single product (hub mode)")
     p_search.add_argument("--tenant", help="Mount a specific tenant partition")
+    p_search.add_argument("--technique", help="Search one public hub topic, without product or tenant")
     p_search.add_argument("query", help="Keyword or regular expression")
     p_search.set_defaults(func=cmd_search)
 
