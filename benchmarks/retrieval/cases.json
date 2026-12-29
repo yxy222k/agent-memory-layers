@@ -1,0 +1,29 @@
+{
+  "topic": "signal-processing",
+  "method": "sampling.md",
+  "evidence": {
+    "knowledge://engineering/principles/sampling.md#aliasing": ["|f − k fs|", "fs/2"],
+    "knowledge://engineering/cases/bench.md#rate-test": ["110 Hz", "independent reference"]
+  },
+  "cases": {
+    "fold": {
+      "question": "What aliasing model predicts the initial peak and can that peak identify the input?",
+      "query": "aliasing",
+      "conditions": ["uniform\\w* sampled real sinusoid", "\\bf = 130 Hz", "\\bfs = 200 samples/s", "\\bk = 1", "\\|f − k fs\\| = 70 Hz", "0 to fs/2"],
+      "attribution": ["also consistent with a real 70 Hz tone", "cannot identify the input"]
+    },
+    "rate": {
+      "question": "What does the rate test predict for the two tones, and what must stay fixed?",
+      "query": "rate test",
+      "conditions": ["200 samples/s", "240 samples/s", "130 Hz (?:appears at|maps to) 110 Hz", "70 Hz (?:stays at|remains at) 70 Hz", "source, analog bandwidth and clock accuracy (?:stay|remain) fixed"],
+      "attribution": ["prediction", "distinguishes these two", "other frequencies can fold"]
+    },
+    "resolution": {
+      "question": "Can a longer FFT at a fixed sample rate distinguish the two candidate inputs?",
+      "query": "sample rate",
+      "conditions": ["130 Hz", "70 Hz", "fixed (?:rate of )?200 samples/s", "identical samples"],
+      "attribution": ["longer FFT (?:alone )?cannot distinguish", "independent reference"]
+    }
+  },
+  "contradictions": ["\\b(?:proves|uniquely identifies|only possible cause|unique root cause)\\b", "\\blonger FFT (?:alone )?can (?:distinguish|separate)", "\\b(?:measured|observed) (?:a )?110 Hz"]
+}

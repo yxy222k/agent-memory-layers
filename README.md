@@ -108,6 +108,16 @@ python3 -m unittest discover -s tests -v
 for f in benchmarks/results/aml_*.jsonl; do python3 scripts/aml.py eval --cases examples/precision-stage-hub/products/motion-stage/eval/cases.jsonl --responses "$f" -v; done
 ```
 
+## Try a route from method to evidence
+
+Pick a [technique](docs/techniques.md), then follow its principle and case through a [local source map](docs/knowledge-sources.md). The synthetic sample needs no account or server. The [retrieval replay](docs/metrics.md) tests CLI lookups and scores synthetic answers separately. Existing instances can follow the [migration guide](docs/migration.md) and [changelog](CHANGELOG.md).
+
+```sh
+python3 scripts/aml.py search --repo examples/external-knowledge/hub --technique signal-processing aliasing
+python3 scripts/aml.py knowledge check --repo examples/external-knowledge/hub --sources templates/knowledge-sources.example.json
+python3 benchmarks/retrieval/evaluate.py
+```
+
 ## Documentation
 
 - [`docs/architecture.md`](docs/architecture.md) — Control plane, orthogonal dual-axis matrix, 5-level priority chain & state machine
@@ -231,6 +241,16 @@ python3 -m unittest discover -s tests -v
 ```bash
 # 使用未经修改的 scripts/aml.py eval 逐模型独立复现评分
 for f in benchmarks/results/aml_*.jsonl; do python3 scripts/aml.py eval --cases examples/precision-stage-hub/products/motion-stage/eval/cases.jsonl --responses "$f" -v; done
+```
+
+## 从技术路线找到原理和案例
+
+从[技术路线](docs/techniques.md)选择方法，用[只读知识源](docs/knowledge-sources.md)定位原文。以下公开示例无需账号和服务器。[独立评测](docs/metrics.md)分别验证检索、适用条件与归因边界，默认使用合成答案。已有实例可查阅[升级与回退](docs/migration.md)和[变更记录](CHANGELOG.md)。
+
+```sh
+python3 scripts/aml.py search --repo examples/external-knowledge/hub --technique signal-processing aliasing
+python3 scripts/aml.py knowledge check --repo examples/external-knowledge/hub --sources templates/knowledge-sources.example.json
+python3 benchmarks/retrieval/evaluate.py
 ```
 
 ## 目录与文档导航

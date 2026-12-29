@@ -1,0 +1,5 @@
+{
+  "fold": "For a uniformly sampled real sinusoid with f = 130 Hz, fs = 200 samples/s and k = 1, |f − k fs| = 70 Hz in the range 0 to fs/2. This is also consistent with a real 70 Hz tone. The peak cannot identify the input.",
+  "rate": "Prediction when changing from 200 samples/s to 240 samples/s while source, analog bandwidth and clock accuracy stay fixed. 130 Hz appears at 110 Hz and 70 Hz stays at 70 Hz. This distinguishes these two hypotheses. Other frequencies can fold into the band.",
+  "resolution": "At a fixed rate of 200 samples/s, 130 Hz and 70 Hz tones can yield identical samples. A longer FFT alone cannot distinguish them. Check an independent reference."
+}

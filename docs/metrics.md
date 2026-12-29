@@ -53,3 +53,24 @@
 | **`refuted` 负结果拦截率** | 遇到历史已证伪方向时，主动引用 `refuted` 条目避免重复实验的比例 | `↑` |
 | **异常一次复现率** | `4_anomalies/open/` 中的待破案单，换另一人按记录能否一次复现异常 | `> 85%` |
 | **四向反哺闭环率** | `resolved` 结案单中完成机理边界、标定 SOP 或操作 Skill 修补的比例 | `↑` |
+
+## Independent retrieval replay · 独立检索复评
+
+从框架根目录执行。原有 `aml eval` 消融评分和结果文件保持独立。
+
+```sh
+python3 benchmarks/retrieval/evaluate.py
+python3 benchmarks/retrieval/evaluate.py --responses benchmarks/retrieval/responses.json
+```
+
+[题集](../benchmarks/retrieval/cases.json)含三道采样问题，共用一条路线、一个原理和一个案例。[答案格式](../benchmarks/retrieval/responses.json)为题号到英文答案的 JSON 对象。默认使用合成答案。传入其他答案时仍会独立重放公开示例，不验证答题者的历史调用。
+
+| Metric | 每题通过条件 |
+|---|---|
+| Retrieval Hit Rate | 预设关键词命中预期主题的方法页，页内确有两个目标链接，CLI 按逻辑地址读到正确章节并命中指定原文片段。 |
+| Condition Completeness | 答案覆盖该题全部条件表达式，包括所需变量、带单位数值和实验控制量。 |
+| Attribution Accuracy | 答案覆盖该题要求的竞争解释或归因边界，且未命中题集列出的反例措辞。 |
+
+分母始终是全部题数。缺答时该题的后两项记零，检索照常实跑。输出含逐题布尔值和三项比例，省略答案和原文。全部通过返回 0，存在未通过项返回 1，输入格式错误返回 2。
+
+This narrow regression fixture uses fixed queries and English regular expressions. It can reject valid paraphrases or miss contradictions. It measures CLI retrieval and rubric coverage independently. Do not use the synthetic scores as model accuracy. For live assessment use fresh sessions, verify actual tool receipts and review the answers against the source passages.
